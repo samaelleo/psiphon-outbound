@@ -32,15 +32,20 @@ APP_DIR = os.environ.get("APP_DIR", "/opt/psiphon-outbound")
 COUNTRIES_FILE = os.path.join(APP_DIR, "countries.conf")
 DISABLED_FILE = os.path.join(APP_DIR, "disabled.conf")
 PANEL_CONF = os.path.join(APP_DIR, "panel.json")
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+STATIC_FILES = {"Vazirmatn.woff2": "font/woff2", "TwemojiCountryFlags.woff2": "font/woff2"}
 CLI = os.environ.get("POB_CLI", "/usr/local/bin/psiphon-outbound")
 UNIT = "psiphon-outbound@{}.service"
 
 CC_RE = re.compile(r"^[A-Z]{2}$")
+USER_RE = re.compile(r"^[A-Za-z0-9_.@-]{3,32}$")
+PATH_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 STARTUP_GRACE = 120          # seconds a fresh instance gets before "down" counts
 HEAL_AFTER_FAILS = 3         # consecutive failed checks before auto-restart
 HEAL_COOLDOWN = 600          # min seconds between two auto-restarts of one country
 SESSION_TTL = 7 * 86400
 MAX_BODY = 64 * 1024
+MAX_EVENTS = 60
 
 DEFAULTS = {
     "listen": "0.0.0.0",
@@ -77,6 +82,11 @@ def save_conf(conf):
 
 def hash_pw(password, salt_hex):
     return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt_hex), 200_000).hex()
+
+
+def check_pw(conf, password):
+    return bool(conf["password_hash"]) and hmac.compare_digest(
+        hash_pw(password, conf["salt"]), conf["password_hash"])
 
 
 def set_password(conf, password):
@@ -290,40 +300,87 @@ class State:
         self.health = {}        # cc -> dict
         self.pool = ThreadPoolExecutor(max_workers=6)
         self.wake = threading.Event()
-        self.events = []        # recent notable events (auto-heal, toggles)
+        self.events = []        # activity feed shown in the panel
+        self.job = None         # current/last multi-country check (progress bar)
+        self.job_seq = 0
 
-    def event(self, msg):
+    def event(self, kind, cc=None, **data):
         with self.lock:
-            self.events.insert(0, {"t": int(time.time()), "msg": msg})
-            del self.events[30:]
+            self.events.insert(0, {"t": int(time.time()), "kind": kind, "cc": cc, **data})
+            del self.events[MAX_EVENTS:]
 
     def h(self, cc):
         return self.health.setdefault(cc, {"fails": 0, "checking": False, "last_heal": 0})
 
-    def check(self, cc, port):
+    def check_many(self, ccs=None, source="manual"):
+        """Queue checks; returns (job_id, number queued)."""
+        disabled = read_disabled()
+        targets = []
+        now = int(time.time())
         with self.lock:
-            hh = self.h(cc)
-            if hh["checking"]:
-                return
-            hh["checking"] = True
+            for cc, port in read_countries():
+                if cc in disabled or (ccs and cc not in ccs):
+                    continue
+                hh = self.h(cc)
+                if hh["checking"]:
+                    continue
+                hh["checking"] = True
+                hh["checking_since"] = now
+                hh["source"] = source
+                targets.append((cc, port))
+            if not targets:
+                return None, 0
+            self.job_seq += 1
+            job_id = self.job_seq
+            # A single-country check never hides the progress of a running check-all.
+            if len(targets) > 1 or not (self.job and self.job["running"]):
+                self.job = {"id": job_id, "total": len(targets), "done": 0, "running": True,
+                            "source": source, "started": now, "ccs": [c for c, _ in targets],
+                            "ok": 0, "mismatch": 0, "down": 0}
+        if len(targets) > 1 and source != "auto":
+            self.event("checkall_start", total=len(targets))
+        for cc, port in targets:
+            self.pool.submit(self.check, cc, port, job_id, source)
+        return job_id, len(targets)
+
+    def check(self, cc, port, job_id, source):
         try:
             r = probe(port)
-        except Exception as e:  # never let the checker thread die
+        except Exception as e:  # never let a worker die
             r = {"ok": False, "error": str(e)[:200]}
+        st = ("ok" if r.get("cc") == cc else "mismatch") if r["ok"] else "down"
+        finished = None
         with self.lock:
             hh = self.h(cc)
+            prev = hh.get("last_status")
             hh["checking"] = False
+            hh.pop("checking_since", None)
             hh["checked_at"] = int(time.time())
+            hh["last_status"] = st
             if r["ok"]:
                 hh.update(ok=True, ip=r["ip"], exit_cc=r["cc"], latency=r["latency"], error="", fails=0)
             else:
                 hh.update(ok=False, ip="", exit_cc="", latency=None, error=r["error"], fails=hh["fails"] + 1)
+            job = self.job
+            if job and job["id"] == job_id:
+                job["done"] += 1
+                job[st] += 1
+                if job["done"] >= job["total"]:
+                    job["running"] = False
+                    job["ended"] = int(time.time())
+                    finished = dict(job)
+        # manual checks always show up in the activity feed, automatic ones only on change
+        if source != "auto" or prev != st:
+            self.event("check", cc, status=st, ip=r.get("ip", ""), exit_cc=r.get("cc", ""),
+                       latency=r.get("latency"), error=r.get("error", ""), auto=source == "auto")
+        if finished and finished["total"] > 1 and source != "auto":
+            self.event("checkall_done", total=finished["total"], ok=finished["ok"],
+                       mismatch=finished["mismatch"], down=finished["down"])
         if not r["ok"]:
             self.maybe_heal(cc)
 
     def maybe_heal(self, cc):
-        conf = CONF
-        if not conf.get("autoheal") or cc in read_disabled():
+        if not CONF.get("autoheal") or cc in read_disabled():
             return
         info = systemd_info([cc]).get(cc, {})
         with self.lock:
@@ -337,24 +394,17 @@ class State:
             hh["last_heal"] = time.time()
             hh["fails"] = 0
         run(["systemctl", "restart", UNIT.format(cc)], timeout=60)
-        self.event(f"{cc}: auto-restart after {HEAL_AFTER_FAILS} failed checks")
-
-    def check_many(self, ccs=None):
-        disabled = read_disabled()
-        for cc, port in read_countries():
-            if cc in disabled or (ccs and cc not in ccs):
-                continue
-            self.pool.submit(self.check, cc, port)
+        self.event("heal", cc, fails=HEAL_AFTER_FAILS)
 
     def check_later(self, cc, delay=60):
-        t = threading.Timer(delay, lambda: self.check_many({cc}))
+        t = threading.Timer(delay, lambda: self.check_many({cc}, source="followup"))
         t.daemon = True
         t.start()
 
     def loop(self):
         time.sleep(20)
         while True:
-            self.check_many()
+            self.check_many(source="auto")
             self.wake.wait(max(60, int(CONF.get("check_interval", 300))))
             self.wake.clear()
 
@@ -398,14 +448,18 @@ class State:
                     "latency": hh.get("latency"), "error": hh.get("error", ""),
                     "fails": hh.get("fails", 0), "checked_at": hh.get("checked_at"),
                     "checking": hh.get("checking", False),
+                    "checking_since": hh.get("checking_since"),
                 })
             events = list(self.events)
+            job = dict(self.job) if self.job else None
         return {
             "countries": rows,
             "psiphon_mem": total_mem,
             "system": meminfo(),
-            "settings": {"check_interval": CONF["check_interval"], "autoheal": CONF["autoheal"]},
+            "settings": {"check_interval": CONF["check_interval"], "autoheal": CONF["autoheal"],
+                         "username": CONF["username"], "base_path": CONF["base_path"]},
             "events": events,
+            "job": job,
             "now": int(time.time()),
         }
 
@@ -435,7 +489,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     # -- helpers
-    def send(self, code, body, ctype="application/json; charset=utf-8", headers=()):
+    def send(self, code, body, ctype="application/json; charset=utf-8", headers=(), cache=False):
         if isinstance(body, (dict, list)):
             body = json.dumps(body, ensure_ascii=False).encode()
         elif isinstance(body, str):
@@ -443,14 +497,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "public, max-age=31536000, immutable" if cache else "no-store")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                         "connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; "
-                         "form-action 'none'")
+                         "font-src 'self'; connect-src 'self'; img-src data:; frame-ancestors 'none'; "
+                         "base-uri 'none'; form-action 'none'")
         for k, v in headers:
             self.send_header(k, v)
         self.end_headers()
@@ -505,7 +559,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def cc_arg(self, data):
         cc = str(data.get("cc", "")).upper()
         if not CC_RE.match(cc) or cc not in {c for c, _ in read_countries()}:
-            raise ValueError("unknown country")
+            raise ValueError("کشور نامعتبر است")
         return cc
 
     # -- GET
@@ -517,6 +571,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(302, "", "text/plain", [("Location", f"/{CONF['base_path']}/")])
         if sub == "/":
             return self.send(200, PAGE, "text/html; charset=utf-8")
+        if sub.startswith("/static/"):
+            name = sub[len("/static/"):]
+            if name not in STATIC_FILES:
+                return self.send(404, "not found", "text/plain")
+            try:
+                with open(os.path.join(STATIC_DIR, name), "rb") as f:
+                    return self.send(200, f.read(), STATIC_FILES[name], cache=True)
+            except OSError:
+                return self.send(404, "not found", "text/plain")
         if not self.authed():
             return self.send(401, {"error": "auth"})
         q = parse_qs(u.query)
@@ -563,17 +626,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with SESS_LOCK:
             cnt, until = LOGIN_FAILS.get(ip, [0, 0])
             if until > now:
-                return self.send(429, {"error": f"locked {int(until - now)}s"})
+                return self.send(429, {"error": f"به‌دلیل تلاش‌های ناموفق، {int(until - now)} ثانیه صبر کنید"})
         user = str(data.get("username", ""))
         pw = str(data.get("password", ""))
-        ok = hmac.compare_digest(user, CONF["username"]) and CONF["password_hash"] and \
-            hmac.compare_digest(hash_pw(pw, CONF["salt"]), CONF["password_hash"])
+        ok = hmac.compare_digest(user, CONF["username"]) and check_pw(CONF, pw)
         with SESS_LOCK:
             if not ok:
                 cnt += 1
                 # 5 wrong tries -> this IP is locked out for 5 minutes
                 LOGIN_FAILS[ip] = [0, now + 300] if cnt >= 5 else [cnt, 0]
-                return self.send(403, {"error": "wrong username or password"})
+                return self.send(403, {"error": "نام کاربری یا رمز اشتباه است"})
             LOGIN_FAILS.pop(ip, None)
             t = secrets.token_urlsafe(32)
             SESSIONS[t] = now + SESSION_TTL
@@ -593,7 +655,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(500, {"error": (err or out).strip()[-300:]})
             with STATE.lock:
                 STATE.health.pop(cc, None)
-            STATE.event(f"{cc}: {'enabled' if on else 'disabled'} from panel")
+            STATE.event("toggle", cc, on=on)
             if on:
                 STATE.check_later(cc, 45)
                 STATE.check_later(cc, 120)
@@ -609,52 +671,76 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 with STATE.lock:
                     STATE.health.clear()
                 if act == "enable":
-                    threading.Timer(90, STATE.check_many).start()
+                    threading.Timer(90, lambda: STATE.check_many(source="followup")).start()
             threading.Thread(target=job, daemon=True).start()
-            STATE.event(f"all countries: {act}d from panel")
+            STATE.event("bulk", action=act)
             return self.send(200, {"ok": True})
 
         if sub == "/api/check":
-            if data.get("cc"):
-                STATE.check_many({self.cc_arg(data)})
-            else:
-                STATE.check_many()
-            return self.send(200, {"ok": True})
+            ccs = {self.cc_arg(data)} if data.get("cc") else None
+            job_id, n = STATE.check_many(ccs)
+            return self.send(200, {"ok": True, "job": job_id, "queued": n})
 
         if sub == "/api/restart":
             cc = self.cc_arg(data)
             if cc in read_disabled():
-                raise ValueError("country is disabled")
+                raise ValueError("این کشور خاموش است")
             run(["systemctl", "restart", UNIT.format(cc)], timeout=60)
             with STATE.lock:
                 STATE.health.pop(cc, None)
-            STATE.event(f"{cc}: restarted from panel")
+            STATE.event("restart", cc)
             STATE.check_later(cc, 45)
             return self.send(200, {"ok": True})
 
         if sub == "/api/settings":
-            if "check_interval" in data:
-                iv = int(data["check_interval"])
-                if not 60 <= iv <= 86400:
-                    raise ValueError("interval must be 60-86400 seconds")
-                CONF["check_interval"] = iv
-            if "autoheal" in data:
-                CONF["autoheal"] = bool(data["autoheal"])
-            pw = str(data.get("new_password") or "")
-            if pw:
-                if len(pw) < 8:
-                    raise ValueError("password must be at least 8 characters")
-                set_password(CONF, pw)
-                with SESS_LOCK:
-                    keep = self.token()
-                    for t in list(SESSIONS):
-                        if t != keep:
-                            SESSIONS.pop(t)
-            save_conf(CONF)
-            STATE.wake.set()
-            return self.send(200, {"ok": True})
+            return self.settings(data)
 
         return self.send(404, {"error": "not found"})
+
+    def settings(self, data):
+        new_user = str(data.get("username", CONF["username"])).strip()
+        new_path = str(data.get("base_path", CONF["base_path"])).strip().strip("/")
+        new_pw = str(data.get("new_password") or "")
+        user_changed = new_user != CONF["username"]
+        path_changed = new_path != CONF["base_path"]
+
+        # validate everything before changing anything
+        if "check_interval" in data:
+            iv = int(data["check_interval"])
+            if not 60 <= iv <= 86400:
+                raise ValueError("فاصله‌ی بررسی باید بین ۶۰ تا ۸۶۴۰۰ ثانیه باشد")
+        if user_changed and not USER_RE.match(new_user):
+            raise ValueError("نام کاربری: ۳ تا ۳۲ کاراکتر از حروف انگلیسی، عدد و _ . @ -")
+        if path_changed and (not PATH_RE.match(new_path) or new_path.lower() in ("api", "static")):
+            raise ValueError("مسیر: ۴ تا ۶۴ کاراکتر از حروف انگلیسی، عدد، _ و -")
+        if new_pw and len(new_pw) < 8:
+            raise ValueError("رمز جدید باید حداقل ۸ کاراکتر باشد")
+        if (user_changed or path_changed or new_pw) and \
+                not check_pw(CONF, str(data.get("current_password", ""))):
+            raise ValueError("برای تغییر نام کاربری، رمز یا مسیر، رمز فعلی را درست وارد کنید")
+
+        if "check_interval" in data:
+            CONF["check_interval"] = int(data["check_interval"])
+        if "autoheal" in data:
+            CONF["autoheal"] = bool(data["autoheal"])
+        if user_changed:
+            CONF["username"] = new_user
+        if new_pw:
+            set_password(CONF, new_pw)
+            with SESS_LOCK:  # log out every other session
+                keep = self.token()
+                for t in list(SESSIONS):
+                    if t != keep:
+                        SESSIONS.pop(t)
+        headers = []
+        if path_changed:
+            CONF["base_path"] = new_path
+            # same session, cookie re-issued for the new path
+            headers.append(self.cookie(self.token(), SESSION_TTL))
+        save_conf(CONF)
+        STATE.wake.set()
+        STATE.event("settings", user=user_changed, path=path_changed, pw=bool(new_pw))
+        return self.send(200, {"ok": True, "base_path": CONF["base_path"]}, headers=headers)
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -682,160 +768,348 @@ PAGE = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Psiphon Outbound</title>
 <style>
-:root{--bg:#f4f5f7;--card:#fff;--fg:#1d2330;--muted:#6b7385;--line:#e3e6ec;--acc:#3563e9;
---ok:#16a34a;--warn:#d97706;--bad:#dc2626;--info:#2563eb;--off:#9aa1ad;--chip:#eef1f6}
-@media (prefers-color-scheme:dark){:root{--bg:#0f1218;--card:#181c24;--fg:#e6e9ef;--muted:#8d95a5;
---line:#272c37;--acc:#6b8cff;--chip:#222833;--off:#5d6470}}
+@font-face{font-family:"Vazirmatn";src:url("static/Vazirmatn.woff2") format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:"Flags";src:url("static/TwemojiCountryFlags.woff2") format("woff2");
+  unicode-range:U+1F1E6-1F1FF,U+1F3F4,U+E0062-E0063,U+E0065,U+E0067,U+E006C,U+E006E,U+E0073-E0074,U+E0077,U+E007F;font-display:swap}
+:root{
+  --bg:#f3f5fb;--bg2:#e9edf7;--card:#ffffff;--card2:#f7f8fc;--fg:#141a2b;--muted:#6a7389;--line:#e2e6f0;
+  --acc:#5b5bf0;--acc2:#8b5cf6;--acc-soft:#ecebfe;
+  --ok:#12a150;--ok-soft:#e3f6ec;--warn:#d97706;--warn-soft:#fdf1df;--bad:#e5484d;--bad-soft:#fde8e8;
+  --info:#2f6fed;--info-soft:#e4edfd;--off:#9aa2b4;--off-soft:#eef0f5;
+  --shadow:0 1px 2px rgba(20,26,43,.04),0 6px 20px rgba(20,26,43,.06);--r:16px;
+}
+:root[data-theme="dark"]{
+  --bg:#0b0e17;--bg2:#121725;--card:#141a28;--card2:#192033;--fg:#e8ebf4;--muted:#8a93a9;--line:#232b3e;
+  --acc:#7c7cff;--acc2:#a78bfa;--acc-soft:#22234a;
+  --ok:#34d27b;--ok-soft:#10301f;--warn:#f5a524;--warn-soft:#33260f;--bad:#ff6369;--bad-soft:#3a1719;
+  --info:#5b9dff;--info-soft:#14264a;--off:#6b7489;--off-soft:#1c2333;
+  --shadow:0 1px 2px rgba(0,0,0,.3),0 8px 24px rgba(0,0,0,.25);
+}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 Tahoma,"Vazirmatn","Segoe UI",sans-serif}
-button,input,select{font:inherit;color:inherit}
-.wrap{max-width:1200px;margin:0 auto;padding:16px}
-header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:14px}
-h1{font-size:18px;margin:0}
-.btn{border:1px solid var(--line);background:var(--card);border-radius:8px;padding:6px 12px;cursor:pointer}
-.btn:hover{border-color:var(--acc)}
-.btn.pri{background:var(--acc);border-color:var(--acc);color:#fff}
-.btn.sm{padding:3px 9px;font-size:12px}
-.btn:disabled{opacity:.5;cursor:default}
-.bar{display:flex;flex-wrap:wrap;gap:8px}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px}
-.stat{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
-.stat b{display:block;font-size:20px}
-.stat span{color:var(--muted);font-size:12px}
-.meter{height:6px;background:var(--chip);border-radius:3px;margin-top:6px;overflow:hidden}
-.meter i{display:block;height:100%;background:var(--acc)}
-.tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
-.tools input{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 10px;min-width:160px}
-.seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
-.seg button{border:0;background:var(--card);padding:6px 10px;cursor:pointer}
-.seg button.on{background:var(--acc);color:#fff}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:10px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:8px}
-.card.off{opacity:.65}
-.top{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.name{display:flex;align-items:center;gap:8px}
-.flag{font-size:22px;line-height:1}
-.name b{font-size:15px}
-.name small{color:var(--muted)}
-.badge{font-size:12px;padding:2px 8px;border-radius:99px;color:#fff;white-space:nowrap}
-.s-ok{background:var(--ok)}.s-mismatch{background:var(--warn)}.s-down,.s-failed{background:var(--bad)}
-.s-starting{background:var(--info)}.s-off,.s-unknown{background:var(--off)}
-dl{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;margin:0;font-size:12.5px}
-dt{color:var(--muted)}dd{margin:0;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+html,body{margin:0;background:var(--bg);color:var(--fg)}
+body{font:14px/1.6 "Flags","Vazirmatn",Tahoma,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased;min-height:100vh;
+  background:radial-gradient(1200px 500px at 85% -10%,var(--acc-soft),transparent 60%),var(--bg)}
+button,input,select,textarea{font:inherit;color:inherit}
+svg{width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.num{font-variant-numeric:tabular-nums}
 bdi{unicode-bidi:isolate;direction:ltr}
-.err{color:var(--bad);font-size:12px;direction:ltr;text-align:left;word-break:break-all}
-.acts{display:flex;gap:6px;flex-wrap:wrap}
-.sw{position:relative;width:42px;height:24px;flex:none}
-.sw input{opacity:0;width:0;height:0}
-.sw span{position:absolute;inset:0;background:var(--off);border-radius:99px;cursor:pointer;transition:.2s}
-.sw span:before{content:"";position:absolute;width:18px;height:18px;top:3px;right:3px;background:#fff;border-radius:50%;transition:.2s}
-.sw input:checked+span{background:var(--ok)}
-.sw input:checked+span:before{transform:translateX(-18px)}
-.sw input:disabled+span{opacity:.5;cursor:wait}
-.modal{position:fixed;inset:0;background:#0008;display:none;align-items:center;justify-content:center;padding:16px;z-index:9}
+
+.wrap{max-width:1280px;margin:0 auto;padding:20px 16px 40px}
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:20px}
+.brand{display:flex;align-items:center;gap:12px}
+.logo{width:44px;height:44px;border-radius:14px;display:grid;place-items:center;color:#fff;
+  background:linear-gradient(135deg,var(--acc),var(--acc2));box-shadow:0 6px 18px color-mix(in srgb,var(--acc) 40%,transparent)}
+.logo svg{width:24px;height:24px}
+.brand h1{margin:0;font-size:18px;font-weight:800;letter-spacing:-.2px}
+.brand p{margin:0;color:var(--muted);font-size:12.5px}
+.actions{display:flex;gap:8px;flex-wrap:wrap}
+
+.btn{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);background:var(--card);border-radius:11px;
+  padding:8px 14px;cursor:pointer;font-weight:600;font-size:13px;transition:.15s;box-shadow:0 1px 1px rgba(0,0,0,.02)}
+.btn:hover{border-color:color-mix(in srgb,var(--acc) 50%,var(--line));transform:translateY(-1px)}
+.btn:active{transform:none}
+.btn.pri{background:linear-gradient(135deg,var(--acc),var(--acc2));border-color:transparent;color:#fff}
+.btn.ghost{background:transparent;box-shadow:none}
+.btn.danger:hover{border-color:var(--bad);color:var(--bad)}
+.btn.sm{padding:6px 10px;font-size:12.5px;border-radius:9px}
+.btn.icon{padding:8px}
+.btn:disabled{opacity:.55;cursor:default;transform:none}
+
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:16px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:14px 16px;box-shadow:var(--shadow);
+  display:flex;gap:12px;align-items:center}
+.stat .ic{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;flex:none}
+.stat .ic svg{width:21px;height:21px}
+.stat b{display:block;font-size:21px;font-weight:800;line-height:1.25;white-space:nowrap}
+.stat span{color:var(--muted);font-size:12.5px}
+.stat .meter{height:6px;background:var(--bg2);border-radius:4px;margin-top:6px;overflow:hidden;width:100%}
+.stat .meter i{display:block;height:100%;border-radius:4px;background:linear-gradient(90deg,var(--acc),var(--acc2))}
+.ic.c-acc{background:var(--acc-soft);color:var(--acc)}.ic.c-ok{background:var(--ok-soft);color:var(--ok)}
+.ic.c-bad{background:var(--bad-soft);color:var(--bad)}.ic.c-info{background:var(--info-soft);color:var(--info)}
+.ic.c-warn{background:var(--warn-soft);color:var(--warn)}
+
+.job{display:none;background:var(--card);border:1px solid color-mix(in srgb,var(--acc) 35%,var(--line));border-radius:var(--r);
+  padding:14px 16px;margin-bottom:16px;box-shadow:var(--shadow)}
+.job.show{display:block}
+.job .head{display:flex;align-items:center;gap:10px;justify-content:space-between;flex-wrap:wrap}
+.job .title{display:flex;align-items:center;gap:10px;font-weight:700}
+.job .bar{height:8px;background:var(--bg2);border-radius:6px;overflow:hidden;margin:10px 0 8px}
+.job .bar i{display:block;height:100%;background:linear-gradient(90deg,var(--acc),var(--acc2));border-radius:6px;transition:width .4s}
+.job.done .bar i{background:var(--ok)}
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chip{display:inline-flex;align-items:center;gap:5px;font-size:12px;padding:3px 9px;border-radius:99px;background:var(--bg2);color:var(--muted)}
+.chip.ok{background:var(--ok-soft);color:var(--ok)}.chip.bad{background:var(--bad-soft);color:var(--bad)}
+.chip.warn{background:var(--warn-soft);color:var(--warn)}.chip.run{background:var(--info-soft);color:var(--info)}
+
+.toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+.search{display:flex;align-items:center;gap:8px;background:var(--card);border:1px solid var(--line);border-radius:11px;padding:0 12px;
+  flex:1;min-width:200px;max-width:340px;color:var(--muted)}
+.search input{border:0;background:transparent;outline:0;padding:9px 0;width:100%;color:var(--fg)}
+.seg{display:flex;background:var(--card);border:1px solid var(--line);border-radius:11px;padding:3px;gap:2px}
+.seg button{border:0;background:transparent;padding:6px 12px;border-radius:8px;cursor:pointer;font-weight:600;font-size:12.5px;color:var(--muted)}
+.seg button.on{background:var(--acc-soft);color:var(--acc)}
+.seg button small{opacity:.75;margin-inline-start:3px}
+.spacer{flex:1}
+
+.layout{display:grid;grid-template-columns:1fr 300px;gap:16px;align-items:start}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:14px;display:flex;flex-direction:column;gap:12px;
+  box-shadow:var(--shadow);transition:box-shadow .3s,border-color .3s,opacity .2s;position:relative;overflow:hidden}
+.card:before{content:"";position:absolute;inset-inline-start:0;top:0;bottom:0;width:4px;background:var(--st,var(--off))}
+.card.off{opacity:.7}
+.card.hl-ok{border-color:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 25%,transparent),var(--shadow)}
+.card.hl-bad{border-color:var(--bad);box-shadow:0 0 0 3px color-mix(in srgb,var(--bad) 25%,transparent),var(--shadow)}
+.card.hl-warn{border-color:var(--warn);box-shadow:0 0 0 3px color-mix(in srgb,var(--warn) 25%,transparent),var(--shadow)}
+.c-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.who{display:flex;align-items:center;gap:10px;min-width:0}
+.flag{width:42px;height:42px;border-radius:12px;background:var(--card2);border:1px solid var(--line);display:grid;place-items:center;font-size:24px;flex:none}
+.who b{display:block;font-size:15px;font-weight:700}
+.who small{color:var(--muted);font-size:12px}
+.pill{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;padding:4px 10px;border-radius:99px;width:max-content}
+.pill .dot{width:7px;height:7px;border-radius:50%;background:currentColor}
+.s-ok{--st:var(--ok)}.s-mismatch{--st:var(--warn)}.s-down,.s-failed{--st:var(--bad)}.s-starting,.s-checking{--st:var(--info)}.s-off,.s-unknown{--st:var(--off)}
+.pill.s-ok{background:var(--ok-soft);color:var(--ok)}.pill.s-mismatch{background:var(--warn-soft);color:var(--warn)}
+.pill.s-down,.pill.s-failed{background:var(--bad-soft);color:var(--bad)}.pill.s-starting,.pill.s-checking{background:var(--info-soft);color:var(--info)}
+.pill.s-off,.pill.s-unknown{background:var(--off-soft);color:var(--off)}
+.pill.s-ok .dot{box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 25%,transparent)}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.m{background:var(--card2);border:1px solid var(--line);border-radius:11px;padding:7px 9px;min-width:0}
+.m span{display:block;color:var(--muted);font-size:11px}
+.m b{display:block;font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.m.wide{grid-column:span 3;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.m.wide b{font-size:13.5px}
+.lat-g{color:var(--ok)}.lat-y{color:var(--warn)}.lat-r{color:var(--bad)}
+.err{color:var(--bad);background:var(--bad-soft);border-radius:9px;padding:6px 9px;font-size:12px;direction:ltr;text-align:left;word-break:break-word}
+.c-foot{display:flex;gap:6px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.c-foot .meta{color:var(--muted);font-size:12px}
+.c-foot .acts{display:flex;gap:6px}
+.offnote{color:var(--muted);font-size:12.5px;background:var(--card2);border:1px dashed var(--line);border-radius:11px;padding:10px;text-align:center}
+
+.sw{position:relative;width:46px;height:26px;flex:none}
+.sw input{opacity:0;width:0;height:0;position:absolute}
+.sw span{position:absolute;inset:0;background:var(--off-soft);border:1px solid var(--line);border-radius:99px;cursor:pointer;transition:.2s}
+.sw span:before{content:"";position:absolute;width:20px;height:20px;top:2px;right:2px;background:#fff;border-radius:50%;transition:.2s;box-shadow:0 1px 3px rgba(0,0,0,.25)}
+.sw input:checked+span{background:var(--ok);border-color:var(--ok)}
+.sw input:checked+span:before{transform:translateX(-20px)}
+.sw input:disabled+span{opacity:.6;cursor:wait}
+.sw input:focus-visible+span{outline:2px solid var(--acc);outline-offset:2px}
+
+.feed{background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);position:sticky;top:16px;
+  max-height:calc(100vh - 32px);display:flex;flex-direction:column}
+.feed h3{margin:0;padding:14px 16px;font-size:14px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px}
+.feed .list{overflow:auto;padding:6px 8px 10px}
+.ev{display:flex;gap:10px;padding:8px;border-radius:10px;align-items:flex-start}
+.ev:hover{background:var(--card2)}
+.ev .ic{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;flex:none}
+.ev .ic svg{width:15px;height:15px}
+.ev .txt{font-size:12.5px;min-width:0}
+.ev .txt div{word-break:break-word}
+.ev .txt small{color:var(--muted);font-size:11.5px}
+.empty{color:var(--muted);text-align:center;padding:24px 10px;font-size:13px}
+
+.modal{position:fixed;inset:0;background:rgba(8,10,20,.55);backdrop-filter:blur(3px);display:none;align-items:center;justify-content:center;padding:16px;z-index:20}
 .modal.open{display:flex}
-.box{background:var(--card);border-radius:12px;padding:16px;width:min(760px,100%);max-height:90vh;display:flex;flex-direction:column;gap:10px}
-.box h3{margin:0;font-size:16px}
-.box pre,.box textarea{direction:ltr;text-align:left;background:var(--bg);border:1px solid var(--line);border-radius:8px;
-padding:10px;margin:0;overflow:auto;font:12px/1.45 ui-monospace,Consolas,monospace;min-height:200px;flex:1;white-space:pre-wrap}
-.box textarea{resize:vertical;min-height:300px}
-.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.row label{min-width:150px;color:var(--muted)}
-.row input[type=number],.row input[type=password]{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:6px 10px;width:200px}
-#login{max-width:340px;margin:12vh auto;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;display:none;flex-direction:column;gap:10px}
-#login input{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;direction:ltr}
+.box{background:var(--card);border:1px solid var(--line);border-radius:18px;width:min(720px,100%);max-height:92vh;display:flex;flex-direction:column;
+  box-shadow:0 30px 80px rgba(0,0,0,.35);animation:pop .18s ease-out}
+@keyframes pop{from{transform:translateY(8px) scale(.98);opacity:0}}
+.box .bh{display:flex;align-items:center;justify-content:space-between;padding:16px 18px;border-bottom:1px solid var(--line)}
+.box .bh h3{margin:0;font-size:16px;display:flex;gap:8px;align-items:center}
+.box .bb{padding:16px 18px;overflow:auto;display:flex;flex-direction:column;gap:14px}
+.box .bf{padding:12px 18px;border-top:1px solid var(--line);display:flex;gap:8px;justify-content:flex-start}
+.box pre,.box textarea{direction:ltr;text-align:left;background:var(--bg);border:1px solid var(--line);border-radius:12px;
+  padding:12px;margin:0;overflow:auto;font:12px/1.5 ui-monospace,Consolas,monospace;min-height:260px;white-space:pre-wrap;word-break:break-all}
+.box textarea{resize:vertical;width:100%}
+.sec{border:1px solid var(--line);border-radius:14px;padding:14px;display:flex;flex-direction:column;gap:12px}
+.sec h4{margin:0;font-size:13.5px;display:flex;align-items:center;gap:8px}
+.field{display:flex;flex-direction:column;gap:5px}
+.field label{font-size:12.5px;color:var(--muted);font-weight:600}
+.field input{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:9px 12px;outline:0;transition:.15s}
+.field input:focus{border-color:var(--acc);box-shadow:0 0 0 3px var(--acc-soft)}
+.field input.ltr{direction:ltr;text-align:left}
+.field .hint{font-size:11.5px;color:var(--muted)}
+.field .preview{direction:ltr;text-align:left;font-size:12px;color:var(--acc);background:var(--acc-soft);border-radius:8px;padding:5px 9px;word-break:break-all}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.inline{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.ferr{color:var(--bad);font-size:12.5px;min-height:1em}
+
+#login{min-height:100vh;display:none;align-items:center;justify-content:center;padding:16px}
+#login form{width:min(380px,100%);background:var(--card);border:1px solid var(--line);border-radius:20px;padding:28px;box-shadow:var(--shadow);
+  display:flex;flex-direction:column;gap:14px}
+#login .logo{margin:0 auto 4px;width:56px;height:56px;border-radius:18px}
+#login h2{margin:0;text-align:center;font-size:18px}
+#login p{margin:0;text-align:center;color:var(--muted);font-size:13px}
 #app{display:none}
-.toast{position:fixed;bottom:16px;left:16px;background:var(--fg);color:var(--bg);padding:8px 14px;border-radius:8px;opacity:0;transition:.3s;pointer-events:none;z-index:10}
-.toast.show{opacity:.95}
-.events{margin-top:16px;font-size:12px;color:var(--muted)}
-.events div{padding:2px 0}
-.spin{display:inline-block;animation:sp 1s linear infinite}@keyframes sp{to{transform:rotate(360deg)}}
-@media (max-width:520px){.grid{grid-template-columns:1fr}.row label{min-width:0}}
+
+.toasts{position:fixed;bottom:16px;left:16px;display:flex;flex-direction:column;gap:8px;z-index:30;max-width:min(380px,calc(100vw - 32px))}
+.toast{display:flex;gap:10px;align-items:flex-start;background:var(--card);border:1px solid var(--line);border-inline-start:4px solid var(--info);
+  border-radius:12px;padding:10px 14px;box-shadow:0 12px 30px rgba(0,0,0,.18);font-size:13px;animation:tin .25s ease-out}
+.toast.ok{border-inline-start-color:var(--ok)}.toast.bad{border-inline-start-color:var(--bad)}.toast.warn{border-inline-start-color:var(--warn)}
+.toast.out{opacity:0;transform:translateY(6px);transition:.3s}
+@keyframes tin{from{opacity:0;transform:translateY(10px)}}
+.spin{animation:sp .9s linear infinite}@keyframes sp{to{transform:rotate(360deg)}}
+
+@media (max-width:1000px){.layout{grid-template-columns:1fr}.feed{position:static;max-height:420px}}
+@media (max-width:560px){.wrap{padding:14px 12px 30px}.grid{grid-template-columns:1fr}.row2{grid-template-columns:1fr}
+  .actions .btn span.l{display:none}.search{max-width:none}.stat b{font-size:17px}
+  .stats{grid-template-columns:1fr 1fr;gap:8px}.stat{padding:10px;gap:8px}.stat .ic{width:34px;height:34px}.stat:last-child{grid-column:span 2}}
 </style>
 </head>
 <body>
-<form id="login" onsubmit="doLogin(event)">
-  <h1>ورود به پنل سایفون</h1>
-  <input id="lu" placeholder="username" autocomplete="username" required>
-  <input id="lp" type="password" placeholder="password" autocomplete="current-password" required>
-  <button class="btn pri">ورود</button>
-  <div id="lerr" class="err"></div>
-</form>
+<div id="login"><form onsubmit="doLogin(event)">
+  <div class="logo" id="loginLogo"></div>
+  <h2>پنل Psiphon Outbound</h2>
+  <p>برای ادامه وارد شوید</p>
+  <div class="field"><label>نام کاربری</label><input id="lu" class="ltr" autocomplete="username" required></div>
+  <div class="field"><label>رمز عبور</label><input id="lp" class="ltr" type="password" autocomplete="current-password" required></div>
+  <button class="btn pri" id="lbtn" style="justify-content:center;padding:11px">ورود</button>
+  <div id="lerr" class="ferr"></div>
+</form></div>
 
 <div id="app" class="wrap">
-  <header>
-    <h1>پنل Psiphon Outbound</h1>
-    <div class="bar">
-      <button class="btn" onclick="checkAll()">بررسی سلامت همه</button>
-      <button class="btn" onclick="showOutbounds()">Outbounds برای x-ui</button>
-      <button class="btn" onclick="openSettings()">تنظیمات</button>
-      <button class="btn" onclick="logout()">خروج</button>
+  <div class="topbar">
+    <div class="brand"><div class="logo" id="brandLogo"></div>
+      <div><h1>Psiphon Outbound</h1><p id="sub">مدیریت خروجی‌های کشوری سایفون</p></div></div>
+    <div class="actions">
+      <button class="btn pri" id="btnCheckAll" onclick="checkAll()"></button>
+      <button class="btn" onclick="showOutbounds()" id="btnOut"></button>
+      <button class="btn" onclick="openSettings()" id="btnSet"></button>
+      <button class="btn icon" onclick="toggleTheme()" id="btnTheme" title="تم روشن/تیره"></button>
+      <button class="btn icon danger" onclick="logout()" id="btnOutLog" title="خروج"></button>
     </div>
-  </header>
-
-  <div class="stats" id="stats"></div>
-
-  <div class="tools">
-    <input id="q" placeholder="جستجو (DE، آلمان، 40007)" oninput="render()">
-    <div class="seg" id="seg">
-      <button data-f="all" class="on">همه</button>
-      <button data-f="on">روشن</button>
-      <button data-f="off">خاموش</button>
-      <button data-f="bad">مشکل‌دار</button>
-    </div>
-    <span style="flex:1"></span>
-    <button class="btn" onclick="bulk('enable')">روشن کردن همه</button>
-    <button class="btn" onclick="bulk('disable')">خاموش کردن همه</button>
   </div>
 
-  <div class="grid" id="grid"></div>
-  <div class="events" id="events"></div>
+  <div class="stats" id="stats"></div>
+  <div class="job" id="job"></div>
+
+  <div class="toolbar">
+    <label class="search" id="searchBox"><input id="q" placeholder="جستجو: DE، آلمان، 40007" oninput="render()"></label>
+    <div class="seg" id="seg"></div>
+    <span class="spacer"></span>
+    <button class="btn sm" onclick="bulk('enable')" id="btnAllOn"></button>
+    <button class="btn sm" onclick="bulk('disable')" id="btnAllOff"></button>
+  </div>
+
+  <div class="layout">
+    <div class="grid" id="grid"></div>
+    <aside class="feed"><h3 id="feedTitle"></h3><div class="list" id="feed"></div></aside>
+  </div>
 </div>
 
 <div class="modal" id="m-out"><div class="box">
-  <h3>Outbounds برای x-ui / 3x-ui</h3>
-  <div class="row"><label><input type="checkbox" id="onlyEn" onchange="showOutbounds()"> فقط کشورهای روشن</label></div>
-  <textarea id="outTxt" readonly></textarea>
-  <div class="row"><button class="btn pri" onclick="copyOut()">کپی</button><button class="btn" onclick="closeM()">بستن</button></div>
+  <div class="bh"><h3 id="outTitle"></h3><button class="btn icon ghost" onclick="closeM()" id="x1"></button></div>
+  <div class="bb">
+    <div class="inline"><span style="color:var(--muted);font-size:13px">این JSON را در x-ui &larr; Xray Configs &larr; Outbounds پیست کنید.</span>
+      <label class="inline" style="gap:8px;font-size:13px">فقط کشورهای روشن<span class="sw"><input type="checkbox" id="onlyEn" onchange="showOutbounds()"><span></span></span></label></div>
+    <textarea id="outTxt" readonly></textarea>
+  </div>
+  <div class="bf"><button class="btn pri" onclick="copyOut()" id="btnCopy"></button><button class="btn" onclick="closeM()">بستن</button></div>
 </div></div>
 
 <div class="modal" id="m-log"><div class="box">
-  <h3 id="logTitle">لاگ</h3>
-  <pre id="logTxt"></pre>
-  <div class="row"><button class="btn" onclick="closeM()">بستن</button></div>
+  <div class="bh"><h3 id="logTitle">لاگ</h3><button class="btn icon ghost" onclick="closeM()" id="x2"></button></div>
+  <div class="bb"><pre id="logTxt"></pre></div>
+  <div class="bf"><button class="btn" id="logRefresh"></button><button class="btn" onclick="closeM()">بستن</button></div>
 </div></div>
 
 <div class="modal" id="m-set"><div class="box">
-  <h3>تنظیمات</h3>
-  <div class="row"><label>فاصله‌ی بررسی خودکار (ثانیه)</label><input type="number" id="sInt" min="60" max="86400"></div>
-  <div class="row"><label>ری‌استارت خودکار کشورهای قطع</label><label class="sw"><input type="checkbox" id="sHeal"><span></span></label></div>
-  <div class="row"><label>رمز جدید (اختیاری)</label><input type="password" id="sPw" placeholder="حداقل ۸ کاراکتر" autocomplete="new-password"></div>
-  <div style="color:var(--muted);font-size:12px">ری‌استارت خودکار: اگر کشوری روشن ۳ بار پشت‌سرهم قطع باشد، سرویسش ری‌استارت می‌شود (حداکثر هر ۱۰ دقیقه یک بار).</div>
-  <div class="row"><button class="btn pri" onclick="saveSettings()">ذخیره</button><button class="btn" onclick="closeM()">بستن</button></div>
+  <div class="bh"><h3 id="setTitle"></h3><button class="btn icon ghost" onclick="closeM()" id="x3"></button></div>
+  <div class="bb">
+    <div class="sec"><h4 id="secHealth"></h4>
+      <div class="row2">
+        <div class="field"><label>فاصله‌ی بررسی خودکار (ثانیه)</label><input id="sInt" class="ltr num" type="number" min="60" max="86400"></div>
+        <div class="field"><label>ری‌استارت خودکار کشورهای قطع</label>
+          <div class="inline" style="height:40px"><span class="hint">بعد از ۳ خطای پشت‌سرهم</span><label class="sw"><input type="checkbox" id="sHeal"><span></span></label></div></div>
+      </div>
+    </div>
+    <div class="sec"><h4 id="secAcc"></h4>
+      <div class="row2">
+        <div class="field"><label>نام کاربری</label><input id="sUser" class="ltr" autocomplete="off"></div>
+        <div class="field"><label>رمز جدید (اختیاری)</label><input id="sPw" class="ltr" type="password" placeholder="حداقل ۸ کاراکتر" autocomplete="new-password"></div>
+      </div>
+      <div class="field"><label>مسیر پنل (path)</label><input id="sPath" class="ltr" oninput="pathPreview()" autocomplete="off">
+        <div class="preview" id="pathPrev"></div>
+        <span class="hint">بعد از تغییر، پنل فقط از آدرس جدید باز می‌شود و صفحه خودکار به آن منتقل می‌شود.</span></div>
+      <div class="field"><label>رمز فعلی <span class="hint">(برای تغییر نام کاربری، رمز یا مسیر لازم است)</span></label>
+        <input id="sCur" class="ltr" type="password" autocomplete="current-password"></div>
+    </div>
+    <div id="sErr" class="ferr"></div>
+  </div>
+  <div class="bf"><button class="btn pri" onclick="saveSettings()" id="btnSave">ذخیره</button><button class="btn" onclick="closeM()">انصراف</button></div>
 </div></div>
 
-<div class="toast" id="toast"></div>
+<div class="toasts" id="toasts"></div>
 
 <script>
+/* ---------- icons ---------- */
+const I={
+ shield:'<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>',
+ globe:'<circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15 15 0 0 1 0 20 15 15 0 0 1 0-20"/>',
+ pulse:'<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
+ check:'<path d="M20 6 9 17l-5-5"/>',
+ x:'<path d="M18 6 6 18M6 6l12 12"/>',
+ alert:'<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/>',
+ refresh:'<path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/>',
+ loader:'<path d="M21 12a9 9 0 1 1-6.2-8.6"/>',
+ power:'<path d="M18.4 6.6a9 9 0 1 1-12.8 0"/><path d="M12 2v10"/>',
+ file:'<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/>',
+ code:'<path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/>',
+ gear:'<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+ logout:'<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>',
+ search:'<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+ chip:'<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/>',
+ server:'<rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><path d="M6 6h.01M6 18h.01"/>',
+ moon:'<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
+ sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+ copy:'<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+ list:'<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
+ user:'<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
+ wrench:'<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.8-3.8a6 6 0 0 1-7.9 7.9l-6.9 6.9a2.1 2.1 0 0 1-3-3l6.9-6.9a6 6 0 0 1 7.9-7.9z"/>',
+};
+const ic=(n,c="")=>`<svg viewBox="0 0 24 24" class="${c}">${I[n]}</svg>`;
+
+/* ---------- data ---------- */
 const NAMES={AT:"اتریش",BE:"بلژیک",BG:"بلغارستان",CA:"کانادا",CH:"سوئیس",CZ:"چک",DE:"آلمان",DK:"دانمارک",
-EE:"استونی",ES:"اسپانیا",FI:"فنلاند",FR:"فرانسه",GB:"انگلیس",HR:"کرواسی",HU:"مجارستان",IE:"ایرلند",IN:"هند",
+EE:"استونی",ES:"اسپانیا",FI:"فنلاند",FR:"فرانسه",GB:"انگلستان",HR:"کرواسی",HU:"مجارستان",IE:"ایرلند",IN:"هند",
 IT:"ایتالیا",JP:"ژاپن",LV:"لتونی",NL:"هلند",NO:"نروژ",PL:"لهستان",PT:"پرتغال",RO:"رومانی",RS:"صربستان",
 SE:"سوئد",SG:"سنگاپور",SK:"اسلواکی",US:"آمریکا",TR:"ترکیه",AE:"امارات",AU:"استرالیا",BR:"برزیل",KR:"کره جنوبی",
 HK:"هنگ‌کنگ",MX:"مکزیک",ZA:"آفریقای جنوبی",LT:"لیتوانی",LU:"لوکزامبورگ",GR:"یونان",UA:"اوکراین",AR:"آرژانتین",CL:"شیلی"};
-const ST={ok:"سالم",mismatch:"کشور متفاوت",down:"قطع",failed:"سرویس متوقف",starting:"در حال اتصال",off:"خاموش",unknown:"بررسی نشده"};
-let S=null,filter="all",busy={};
+const ST={ok:"سالم",mismatch:"کشور متفاوت",down:"قطع",failed:"سرویس متوقف",starting:"در حال اتصال",off:"خاموش",unknown:"بررسی نشده",checking:"در حال بررسی"};
+/* watch: countries whose next test result should pop a toast (cc -> give-up time) */
+let S=null,filter="all",busy={},watch=new Map(),prevChecked={},prevJobRunning=null,hl={},pollTimer=null;
+
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const flag=cc=>/^[A-Z]{2}$/.test(cc)?String.fromCodePoint(...[...cc].map(c=>127397+c.charCodeAt(0))):"";
+const flag=cc=>/^[A-Z]{2}$/.test(cc)?String.fromCodePoint(...[...cc].map(c=>127397+c.charCodeAt(0))):"🏳";
+const nm=cc=>NAMES[cc]||cc;
 const mb=b=>b==null?"-":(b/1048576).toFixed(0)+" MB";
 const gb=b=>b==null?"-":(b/1073741824).toFixed(2)+" GB";
 function dur(s){if(s==null)return"-";if(s<60)return s+"s";if(s<3600)return Math.floor(s/60)+"m";
  if(s<86400)return Math.floor(s/3600)+"h "+Math.floor(s%3600/60)+"m";return Math.floor(s/86400)+"d "+Math.floor(s%86400/3600)+"h";}
-function ago(t){if(!t||!S)return"-";return "<bdi>"+dur(S.now-t)+"</bdi> پیش";}
-function toast(m){const t=$("toast");t.textContent=m;t.classList.add("show");clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove("show"),2500);}
+function ago(t){if(!t||!S)return"-";const d=S.now-t;return d<5?"همین الان":"<bdi>"+dur(d)+"</bdi> پیش";}
+const latCls=l=>l==null?"":l<800?"lat-g":l<2000?"lat-y":"lat-r";
 
+/* ---------- theme ---------- */
+function getTheme(){try{return localStorage.getItem("pob-theme")}catch(e){return null}}
+function applyTheme(t){
+  if(!t)t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";
+  document.documentElement.dataset.theme=t;
+  $("btnTheme").innerHTML=ic(t=="dark"?"sun":"moon");
+}
+function toggleTheme(){const t=document.documentElement.dataset.theme=="dark"?"light":"dark";try{localStorage.setItem("pob-theme",t)}catch(e){}applyTheme(t);}
+
+/* ---------- toasts ---------- */
+function toast(msg,type="info",ms=3500){
+  const t=document.createElement("div");t.className="toast "+type;
+  const icn={ok:"check",bad:"x",warn:"alert",info:"pulse"}[type]||"pulse";
+  t.innerHTML=ic(icn)+`<div>${msg}</div>`;
+  $("toasts").prepend(t);
+  setTimeout(()=>{t.classList.add("out");setTimeout(()=>t.remove(),300)},ms);
+}
+
+/* ---------- api ---------- */
 async function api(path,body){
   const o=body===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json","X-Requested-With":"pob"},body:JSON.stringify(body)};
   const r=await fetch("api/"+path,o);
@@ -844,89 +1118,203 @@ async function api(path,body){
   if(!r.ok)throw new Error(j.error||("HTTP "+r.status));
   return j;
 }
-function showLogin(){$("app").style.display="none";$("login").style.display="flex";}
+function showLogin(){$("app").style.display="none";$("login").style.display="flex";S=null;}
 async function doLogin(e){
-  e.preventDefault();$("lerr").textContent="";
-  try{await api("login",{username:$("lu").value,password:$("lp").value});$("lp").value="";
-    $("login").style.display="none";$("app").style.display="block";load();}
+  e.preventDefault();$("lerr").textContent="";$("lbtn").disabled=true;
+  try{await api("login",{username:$("lu").value,password:$("lp").value});$("lp").value="";await load();}
   catch(x){$("lerr").textContent=x.message;}
+  $("lbtn").disabled=false;
 }
 async function logout(){try{await api("logout",{})}catch(e){}showLogin();}
 
+/* ---------- polling ---------- */
+function anyActive(){const n=Date.now();for(const[k,v]of watch)if(v<n)watch.delete(k);return S&&(S.countries.some(c=>c.checking)||(S.job&&S.job.running)||Object.keys(busy).length||watch.size);}
+function schedule(){clearTimeout(pollTimer);pollTimer=setTimeout(load,anyActive()?1000:4000);}
 async function load(){
-  try{S=await api("state");$("login").style.display="none";$("app").style.display="block";render();}
-  catch(e){if(e.message!="auth")console.error(e);}
+  try{
+    const prev=S;S=await api("state");
+    $("login").style.display="none";$("app").style.display="block";
+    detectResults(prev);render();
+  }catch(e){if(e.message!="auth")console.error(e);}
+  schedule();
 }
 
+function detectResults(prev){
+  for(const c of S.countries){
+    const before=prevChecked[c.cc];
+    if(prev&&c.checked_at&&before!==undefined&&c.checked_at!==before){
+      const kind=c.status=="ok"?"ok":c.status=="mismatch"?"warn":"bad";
+      hl[c.cc]={kind,until:Date.now()+2600};
+      if(watch.has(c.cc)){
+        watch.delete(c.cc);
+        if(!(S.job&&S.job.running&&S.job.total>1))toast(resultText(c),kind,5000);
+      }
+    }
+    prevChecked[c.cc]=c.checked_at||null;
+  }
+  const j=S.job;
+  if(j&&prevJobRunning&&prevJobRunning.id==j.id&&!j.running&&j.total>1&&j.source!="auto"){
+    const bad=j.down,kind=bad?"warn":"ok";
+    toast(`بررسی همه تمام شد: <b>${j.ok}</b> سالم${j.mismatch?`، <b>${j.mismatch}</b> کشور متفاوت`:""}${bad?`، <b>${bad}</b> قطع`:""}`,kind,6000);
+  }
+  prevJobRunning=j&&j.running?j:null;
+}
+function resultText(c){
+  if(c.status=="ok")return `<b>${nm(c.cc)}</b> سالم است — <bdi>${esc(c.ip)}</bdi> · <bdi>${c.latency} ms</bdi>`;
+  if(c.status=="mismatch")return `<b>${nm(c.cc)}</b> کار می‌کند ولی از ${flag(c.exit_cc)} ${nm(c.exit_cc)} خارج می‌شود`;
+  return `<b>${nm(c.cc)}</b> قطع است${c.error?` — <bdi>${esc(c.error)}</bdi>`:""}`;
+}
+
+/* ---------- render ---------- */
 function render(){
   if(!S)return;
   const C=S.countries,on=C.filter(c=>c.enabled),ok=C.filter(c=>c.status=="ok"),
         bad=C.filter(c=>["down","failed","mismatch"].includes(c.status));
   const sys=S.system,used=sys.total&&sys.available!=null?sys.total-sys.available:null;
   const pct=used&&sys.total?Math.round(used/sys.total*100):0;
+  $("sub").innerHTML=`${on.length} کشور روشن · بررسی خودکار هر <bdi>${dur(S.settings.check_interval)}</bdi>`;
   $("stats").innerHTML=
-   `<div class="stat"><b><bdi>${on.length} / ${C.length}</bdi></b><span>کشور روشن</span></div>
-    <div class="stat"><b style="color:var(--ok)">${ok.length}</b><span>سالم</span></div>
-    <div class="stat"><b style="color:var(--bad)">${bad.length}</b><span>مشکل‌دار</span></div>
-    <div class="stat"><b><bdi>${mb(S.psiphon_mem)}</bdi></b><span>رم مصرفی سایفون</span></div>
-    <div class="stat"><b><bdi>${gb(used)} / ${gb(sys.total)}</bdi></b><span>رم سرور (${pct}%)</span><div class="meter"><i style="width:${pct}%"></i></div></div>`;
+   `<div class="stat"><div class="ic c-acc">${ic("globe")}</div><div><b class="num"><bdi>${on.length} / ${C.length}</bdi></b><span>کشور روشن</span></div></div>
+    <div class="stat"><div class="ic c-ok">${ic("shield")}</div><div><b class="num">${ok.length}</b><span>سالم</span></div></div>
+    <div class="stat"><div class="ic c-bad">${ic("alert")}</div><div><b class="num">${bad.length}</b><span>مشکل‌دار</span></div></div>
+    <div class="stat"><div class="ic c-info">${ic("chip")}</div><div><b class="num"><bdi>${mb(S.psiphon_mem)}</bdi></b><span>رم مصرفی سایفون</span></div></div>
+    <div class="stat"><div class="ic c-warn">${ic("server")}</div><div style="flex:1"><b class="num"><bdi>${used==null?"-":(used/1073741824).toFixed(2)} / ${gb(sys.total)}</bdi></b>
+      <span>رم سرور · ${pct}%</span><div class="meter"><i style="width:${pct}%"></i></div></div></div>`;
+  renderJob();
+  const counts={all:C.length,on:on.length,off:C.length-on.length,bad:bad.length};
+  $("seg").innerHTML=[["all","همه"],["on","روشن"],["off","خاموش"],["bad","مشکل‌دار"]].map(([k,l])=>
+    `<button data-f="${k}" class="${filter==k?"on":""}">${l}<small class="num">${counts[k]}</small></button>`).join("");
   const q=$("q").value.trim().toLowerCase();
   const list=C.filter(c=>{
     if(filter=="on"&&!c.enabled)return false;
     if(filter=="off"&&c.enabled)return false;
     if(filter=="bad"&&!["down","failed","mismatch"].includes(c.status))return false;
-    if(q&&!(c.cc.toLowerCase().includes(q)||(NAMES[c.cc]||"").includes(q)||String(c.port).includes(q)))return false;
+    if(q&&!(c.cc.toLowerCase().includes(q)||nm(c.cc).includes(q)||String(c.port).includes(q)))return false;
     return true;});
-  $("grid").innerHTML=list.map(c=>{
-    const b=busy[c.cc];
-    const exit=c.exit_cc?`<bdi>${flag(c.exit_cc)} ${esc(c.exit_cc)} · ${esc(c.ip)}</bdi>`:"-";
-    return `<div class="card ${c.enabled?"":"off"}">
-      <div class="top"><div class="name"><span class="flag">${flag(c.cc)}</span>
-        <div><b>${esc(NAMES[c.cc]||c.cc)}</b> <small><bdi>${esc(c.cc)} · 127.0.0.1:${c.port}</bdi></small></div></div>
-        <label class="sw" title="روشن/خاموش"><input type="checkbox" ${c.enabled?"checked":""} ${b?"disabled":""}
-          onchange="toggle('${c.cc}',this.checked)"><span></span></label></div>
-      <div><span class="badge s-${c.status}">${c.checking?'<span class="spin">⟳</span> ':""}${ST[c.status]||c.status}</span></div>
-      ${c.enabled?`<dl>
-        <dt>خروجی</dt><dd>${exit}</dd>
-        <dt>تأخیر</dt><dd><bdi>${c.latency!=null?c.latency+" ms":"-"}</bdi></dd>
-        <dt>رم</dt><dd><bdi>${mb(c.mem)}</bdi></dd>
-        <dt>آپتایم</dt><dd><bdi>${dur(c.uptime)}</bdi></dd>
-        <dt>ری‌استارت‌ها</dt><dd>${c.restarts}</dd>
-        <dt>آخرین بررسی</dt><dd>${ago(c.checked_at)}${c.fails?` · ${c.fails} خطا`:""}</dd>
-      </dl>${c.error&&c.status!="ok"?`<div class="err">${esc(c.error)}</div>`:""}
-      <div class="acts">
-        <button class="btn sm" onclick="check('${c.cc}')" ${c.checking?"disabled":""}>بررسی</button>
-        <button class="btn sm" onclick="restart('${c.cc}')">ری‌استارت</button>
-        <button class="btn sm" onclick="logs('${c.cc}')">لاگ</button>
-      </div>`:`<div style="color:var(--muted);font-size:12px">خاموش است و رمی مصرف نمی‌کند. پورت ${c.port} برایش رزرو می‌ماند.</div>`}
-    </div>`;}).join("")||`<div style="color:var(--muted)">موردی نیست</div>`;
-  $("events").innerHTML=S.events.length?"<b>رویدادها</b>"+S.events.slice(0,10).map(e=>
-    `<div>${new Date(e.t*1000).toLocaleString("fa-IR")} — ${esc(e.msg)}</div>`).join(""):"";
+  const now=Date.now();
+  $("grid").innerHTML=list.map(c=>card(c,now)).join("")||`<div class="empty">موردی پیدا نشد</div>`;
+  renderFeed();
 }
 
-$("seg").onclick=e=>{const f=e.target.dataset.f;if(!f)return;filter=f;
-  [...$("seg").children].forEach(b=>b.classList.toggle("on",b.dataset.f==f));render();};
+function card(c,now){
+  const b=busy[c.cc];
+  const st=c.checking?"checking":c.status;
+  const h=hl[c.cc]&&hl[c.cc].until>now?" hl-"+hl[c.cc].kind:"";
+  let pill;
+  if(b)pill=`<span class="pill s-checking">${ic("loader","spin")}${b}</span>`;
+  else if(c.checking){const el=c.checking_since?Math.max(0,S.now-c.checking_since):0;
+    pill=`<span class="pill s-checking">${ic("loader","spin")}در حال بررسی… <bdi class="num">${el}s</bdi></span>`;}
+  else pill=`<span class="pill s-${c.status}"><span class="dot"></span>${ST[c.status]||c.status}</span>`;
+  const head=`<div class="c-top"><div class="who"><div class="flag">${flag(c.cc)}</div>
+      <div><b>${esc(nm(c.cc))}</b><small><bdi>${esc(c.cc)} · 127.0.0.1:${c.port}</bdi></small></div></div>
+      <label class="sw" title="${c.enabled?"خاموش کردن":"روشن کردن"}"><input type="checkbox" ${c.enabled?"checked":""} ${b?"disabled":""}
+        onchange="toggle('${c.cc}',this.checked)"><span></span></label></div>`;
+  if(!c.enabled)return `<div class="card off s-off${h}" id="card-${c.cc}">${head}${pill}
+      <div class="offnote">خاموش است و رمی مصرف نمی‌کند · پورت <bdi class="num">${c.port}</bdi> رزرو می‌ماند</div></div>`;
+  const exit=c.exit_cc?`<bdi>${flag(c.exit_cc)} ${esc(c.ip)}</bdi>`:"-";
+  return `<div class="card s-${st}${h}" id="card-${c.cc}">${head}${pill}
+    <div class="metrics">
+      <div class="m wide"><span>IP خروجی</span><b class="num">${exit}</b></div>
+      <div class="m"><span>تأخیر</span><b class="num ${latCls(c.latency)}"><bdi>${c.latency!=null?c.latency+" ms":"-"}</bdi></b></div>
+      <div class="m"><span>رم</span><b class="num"><bdi>${mb(c.mem)}</bdi></b></div>
+      <div class="m"><span>آپتایم</span><b class="num"><bdi>${dur(c.uptime)}</bdi></b></div>
+    </div>
+    ${c.error&&!c.checking&&c.status!="ok"&&c.status!="starting"?`<div class="err">${esc(c.error)}</div>`:""}
+    <div class="c-foot"><span class="meta">بررسی: ${ago(c.checked_at)}${c.fails?` · <span style="color:var(--bad)">${c.fails} خطا</span>`:""} · ری‌استارت: <span class="num">${c.restarts}</span></span>
+      <div class="acts">
+        <button class="btn sm" onclick="check('${c.cc}')" ${c.checking||b?"disabled":""} title="تست سلامت">${ic(c.checking?"loader":"pulse",c.checking?"spin":"")}تست</button>
+        <button class="btn sm icon" onclick="restart('${c.cc}')" ${b?"disabled":""} title="ری‌استارت">${ic("refresh")}</button>
+        <button class="btn sm icon" onclick="logs('${c.cc}')" title="لاگ">${ic("file")}</button>
+      </div></div>
+  </div>`;
+}
 
+function renderJob(){
+  const j=S.job,el=$("job");
+  const show=j&&j.total>1&&j.source!="auto"&&(j.running||(j.ended&&S.now-j.ended<8));
+  if(!show){el.className="job";return;}
+  const pct=Math.round(j.done/j.total*100);
+  const by={};S.countries.forEach(c=>by[c.cc]=c);
+  const chips=j.ccs.map(cc=>{const c=by[cc]||{};let cls="run",icn=ic("loader","spin");
+    if(!c.checking&&c.checked_at&&c.checked_at>=j.started){
+      cls=c.status=="ok"?"ok":c.status=="mismatch"?"warn":"bad";icn=ic(cls=="ok"?"check":cls=="warn"?"alert":"x");}
+    return `<span class="chip ${cls}">${icn}${flag(cc)} ${esc(nm(cc))}</span>`;}).join("");
+  el.className="job show"+(j.running?"":" done");
+  el.innerHTML=`<div class="head"><div class="title">${j.running?ic("loader","spin"):ic("check")}
+      ${j.running?"در حال بررسی سلامت کشورها…":"بررسی تمام شد"}</div>
+      <span class="num" style="color:var(--muted)"><bdi>${j.done} / ${j.total}</bdi> · ${j.ok} سالم${j.mismatch?` · ${j.mismatch} متفاوت`:""}${j.down?` · ${j.down} قطع`:""}</span></div>
+    <div class="bar"><i style="width:${pct}%"></i></div><div class="chips">${chips}</div>`;
+}
+
+function evView(e){
+  const n=e.cc?`<b>${flag(e.cc)} ${esc(nm(e.cc))}</b>`:"";
+  switch(e.kind){
+    case "check":{
+      const tag=e.auto?` <small>(خودکار)</small>`:"";
+      if(e.status=="ok")return["c-ok","check",`${n} سالم — <bdi>${esc(e.ip)} · ${e.latency} ms</bdi>${tag}`];
+      if(e.status=="mismatch")return["c-warn","alert",`${n} از ${flag(e.exit_cc)} ${esc(nm(e.exit_cc))} خارج می‌شود${tag}`];
+      return["c-bad","x",`${n} قطع است${tag}<br><small><bdi>${esc(e.error)}</bdi></small>`];}
+    case "checkall_start":return["c-info","pulse",`بررسی سلامت <b>${e.total}</b> کشور شروع شد`];
+    case "checkall_done":return[e.down?"c-warn":"c-ok","shield",`بررسی همه تمام شد: ${e.ok} سالم${e.mismatch?`، ${e.mismatch} متفاوت`:""}${e.down?`، ${e.down} قطع`:""}`];
+    case "toggle":return[e.on?"c-ok":"c-acc","power",`${n} ${e.on?"روشن شد":"خاموش شد"}`];
+    case "restart":return["c-info","refresh",`${n} ری‌استارت شد`];
+    case "heal":return["c-warn","wrench",`${n} بعد از ${e.fails} خطای پشت‌سرهم خودکار ری‌استارت شد`];
+    case "bulk":return["c-acc","power",`همه‌ی کشورها ${e.action=="enable"?"روشن":"خاموش"} شدند`];
+    case "settings":return["c-acc","gear",`تنظیمات ذخیره شد${e.user?" · نام کاربری":""}${e.pw?" · رمز":""}${e.path?" · مسیر":""}`];
+  }
+  return["c-acc","pulse",esc(e.kind)];
+}
+function renderFeed(){
+  $("feed").innerHTML=S.events.length?S.events.map(e=>{const[cls,icn,html]=evView(e);
+    return `<div class="ev"><div class="ic ${cls}">${ic(icn)}</div><div class="txt"><div>${html}</div><small>${ago(e.t)}</small></div></div>`;}).join("")
+    :`<div class="empty">هنوز فعالیتی ثبت نشده.<br>روی «تست همه» بزنید.</div>`;
+}
+
+$("seg").onclick=e=>{const b=e.target.closest("button");if(!b)return;filter=b.dataset.f;render();};
+
+/* ---------- actions ---------- */
 async function toggle(cc,on){
-  busy[cc]=1;render();
-  try{await api("toggle",{cc,enabled:on});toast(`${NAMES[cc]||cc} ${on?"روشن شد":"خاموش شد"}`);}
-  catch(e){toast("خطا: "+e.message);}
+  busy[cc]=on?"در حال روشن کردن…":"در حال خاموش کردن…";render();
+  try{
+    await api("toggle",{cc,enabled:on});
+    toast(on?`<b>${nm(cc)}</b> روشن شد — اتصال ۳۰ تا ۹۰ ثانیه طول می‌کشد و بعد خودکار تست می‌شود`:`<b>${nm(cc)}</b> خاموش شد و رمش آزاد شد`,on?"ok":"info",on?6000:3500);
+    if(on)watch.set(cc,Date.now()+180000);
+  }catch(e){toast("خطا: "+esc(e.message),"bad");}
   delete busy[cc];load();
 }
 async function bulk(a){
   if(!confirm(a=="enable"?"همه‌ی کشورها روشن شوند؟":"همه‌ی کشورها خاموش شوند؟"))return;
-  try{await api("bulk",{action:a});toast("در حال انجام…");}catch(e){toast("خطا: "+e.message);}
-  setTimeout(load,3000);
+  try{await api("bulk",{action:a});toast(a=="enable"?"در حال روشن کردن همه…":"در حال خاموش کردن همه…","info");}catch(e){toast("خطا: "+esc(e.message),"bad");}
+  setTimeout(load,2500);
 }
-async function check(cc){try{await api("check",{cc});toast("بررسی "+(NAMES[cc]||cc)+"…");setTimeout(load,800);}catch(e){toast(e.message);}}
-async function checkAll(){try{await api("check",{});toast("بررسی همه شروع شد…");setTimeout(load,800);}catch(e){toast(e.message);}}
+async function check(cc){
+  try{const r=await api("check",{cc});
+    if(r.queued){watch.set(cc,Date.now()+180000);toast(`تست <b>${nm(cc)}</b> شروع شد…`,"info",2500);}
+    else toast(`<b>${nm(cc)}</b> در حال تست است`,"info");
+    load();
+  }catch(e){toast("خطا: "+esc(e.message),"bad");}
+}
+async function checkAll(){
+  const b=$("btnCheckAll");b.disabled=true;
+  try{const r=await api("check",{});
+    if(r.queued){S&&S.countries.forEach(c=>c.enabled&&watch.set(c.cc,Date.now()+180000));toast(`تست <b>${r.queued}</b> کشور شروع شد…`,"info",2500);}
+    else toast("کشور روشنی برای تست نیست یا همه در حال تست‌اند","warn");
+    await load();
+  }catch(e){toast("خطا: "+esc(e.message),"bad");}
+  b.disabled=false;
+}
 async function restart(cc){
-  if(!confirm(`سرویس ${NAMES[cc]||cc} ری‌استارت شود؟`))return;
-  try{await api("restart",{cc});toast("ری‌استارت شد");}catch(e){toast("خطا: "+e.message);}load();
+  if(!confirm(`سرویس ${nm(cc)} ری‌استارت شود؟`))return;
+  busy[cc]="در حال ری‌استارت…";render();
+  try{await api("restart",{cc});toast(`<b>${nm(cc)}</b> ری‌استارت شد — حدود ۴۵ ثانیه بعد خودکار تست می‌شود`,"ok",5000);watch.set(cc,Date.now()+180000);}
+  catch(e){toast("خطا: "+esc(e.message),"bad");}
+  delete busy[cc];load();
 }
+let logCC=null;
 async function logs(cc){
-  $("logTitle").textContent="لاگ "+(NAMES[cc]||cc);$("logTxt").textContent="…";$("m-log").classList.add("open");
-  try{const j=await api("logs?cc="+cc);$("logTxt").textContent=j.log||"(خالی)";
+  logCC=cc||logCC;
+  $("logTitle").innerHTML=ic("file")+" لاگ "+esc(nm(logCC));$("logTxt").textContent="در حال دریافت…";$("m-log").classList.add("open");
+  try{const j=await api("logs?cc="+logCC);$("logTxt").textContent=j.log||"(خالی)";
     const p=$("logTxt");p.scrollTop=p.scrollHeight;}catch(e){$("logTxt").textContent=e.message;}
 }
 async function showOutbounds(){
@@ -937,20 +1325,50 @@ async function showOutbounds(){
 async function copyOut(){
   const t=$("outTxt");
   try{await navigator.clipboard.writeText(t.value);}catch(e){t.select();document.execCommand("copy");}
-  toast("کپی شد");
+  toast("JSON کپی شد","ok");
 }
-function openSettings(){$("sInt").value=S.settings.check_interval;$("sHeal").checked=S.settings.autoheal;$("sPw").value="";$("m-set").classList.add("open");}
+function pathPreview(){$("pathPrev").textContent=location.origin+"/"+$("sPath").value.trim().replace(/^\/+|\/+$/g,"")+"/";}
+function openSettings(){
+  const s=S.settings;$("sInt").value=s.check_interval;$("sHeal").checked=s.autoheal;
+  $("sUser").value=s.username;$("sPath").value=s.base_path;$("sPw").value="";$("sCur").value="";$("sErr").textContent="";
+  pathPreview();$("m-set").classList.add("open");
+}
 async function saveSettings(){
-  const b={check_interval:+$("sInt").value,autoheal:$("sHeal").checked};
+  const b={check_interval:+$("sInt").value,autoheal:$("sHeal").checked,username:$("sUser").value.trim(),
+           base_path:$("sPath").value.trim().replace(/^\/+|\/+$/g,""),current_password:$("sCur").value};
   if($("sPw").value)b.new_password=$("sPw").value;
-  try{await api("settings",b);toast("ذخیره شد");closeM();load();}catch(e){toast("خطا: "+e.message);}
+  const btn=$("btnSave");btn.disabled=true;$("sErr").textContent="";
+  try{
+    const r=await api("settings",b);
+    if(r.base_path!==S.settings.base_path){
+      toast("مسیر پنل عوض شد، در حال انتقال به آدرس جدید…","ok");
+      setTimeout(()=>location.href="/"+r.base_path+"/",1200);return;
+    }
+    toast("تنظیمات ذخیره شد","ok");closeM();load();
+  }catch(e){$("sErr").textContent=e.message;}
+  btn.disabled=false;
 }
 function closeM(){document.querySelectorAll(".modal.open").forEach(m=>m.classList.remove("open"));}
-document.querySelectorAll(".modal").forEach(m=>m.onclick=e=>{if(e.target==m)closeM();});
+document.querySelectorAll(".modal").forEach(m=>m.addEventListener("mousedown",e=>{if(e.target==m)closeM();}));
 document.addEventListener("keydown",e=>{if(e.key=="Escape")closeM();});
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&S)load();});
 
+/* ---------- static bits ---------- */
+$("brandLogo").innerHTML=ic("globe");$("loginLogo").innerHTML=ic("globe");
+$("btnCheckAll").innerHTML=ic("pulse")+'<span class="l">تست همه</span>';
+$("btnOut").innerHTML=ic("code")+'<span class="l">Outbounds</span>';
+$("btnSet").innerHTML=ic("gear")+'<span class="l">تنظیمات</span>';
+$("btnOutLog").innerHTML=ic("logout");
+$("btnAllOn").innerHTML=ic("power")+"روشن کردن همه";$("btnAllOff").innerHTML=ic("power")+"خاموش کردن همه";
+$("searchBox").insertAdjacentHTML("afterbegin",ic("search"));
+$("feedTitle").innerHTML=ic("list")+"فعالیت‌ها";
+$("outTitle").innerHTML=ic("code")+"Outbounds برای x-ui / 3x-ui";
+$("setTitle").innerHTML=ic("gear")+"تنظیمات";
+$("secHealth").innerHTML=ic("pulse")+"بررسی سلامت";$("secAcc").innerHTML=ic("user")+"حساب و آدرس پنل";
+$("btnCopy").innerHTML=ic("copy")+"کپی";$("logRefresh").innerHTML=ic("refresh")+"تازه‌سازی";$("logRefresh").onclick=()=>logs();
+["x1","x2","x3"].forEach(id=>$(id).innerHTML=ic("x"));
+applyTheme(getTheme());
 load();
-setInterval(()=>{if($("app").style.display=="block"&&!document.hidden)load();},4000);
 </script>
 </body>
 </html>

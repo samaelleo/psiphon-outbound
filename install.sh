@@ -113,6 +113,8 @@ install -m 644 "$SRC/systemd/psiphon-outbound-firewall.service" /etc/systemd/sys
 install -m 644 "$SRC/systemd/psiphon-outbound-panel.service"    /etc/systemd/system/
 install -d -m 700 "$APP_DIR/panel"
 install -m 700 "$SRC/panel/panel.py" "$APP_DIR/panel/panel.py"
+install -d -m 755 "$APP_DIR/panel/static"
+install -m 644 "$SRC"/panel/static/* "$APP_DIR/panel/static/"
 chown root:"$SERVICE_USER" "$APP_DIR/base.config.json"
 systemctl daemon-reload
 
