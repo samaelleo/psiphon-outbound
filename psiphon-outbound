@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+# psiphon-outbound — one Psiphon instance per country, each exposed as a
+# SOCKS5 proxy on 127.0.0.1:<port>, ready to be used as an x-ui / 3x-ui outbound.
+set -euo pipefail
+
+APP_DIR="${APP_DIR:-/opt/psiphon-outbound}"
+BIN="$APP_DIR/bin/psiphon-tunnel-core"
+BASE_CONFIG="$APP_DIR/base.config.json"
+COUNTRIES_FILE="$APP_DIR/countries.conf"
+INST_DIR="$APP_DIR/instances"
+SERVICE_USER="psiphon"
+UNIT="psiphon-outbound@"
+HTTP_PORT_OFFSET=1000          # internal HTTP proxy port = socks port + 1000 (loopback only)
+FW_CHAIN="PSIPHON-OUTBOUND"
+
+c_red()   { printf '\033[31m%s\033[0m\n' "$*"; }
+c_green() { printf '\033[32m%s\033[0m\n' "$*"; }
+c_yel()   { printf '\033[33m%s\033[0m\n' "$*"; }
+die()     { c_red "ERROR: $*" >&2; exit 1; }
+need_root() { [[ $EUID -eq 0 ]] || die "run as root (sudo)"; }
+
+# --- countries.conf: "<CC> <SOCKS_PORT>" per line, '#' comments allowed -------
+read_countries() {
+  [[ -f "$COUNTRIES_FILE" ]] || die "$COUNTRIES_FILE not found"
+  grep -vE '^\s*(#|$)' "$COUNTRIES_FILE" | awk '{print toupper($1), $2}'
+}
+
+validate_countries() {
+  local seen_cc="" seen_port="" cc port
+  while read -r cc port; do
+    [[ "$cc" =~ ^[A-Z]{2}$ ]] || die "bad country code '$cc' in $COUNTRIES_FILE"
+    [[ "$port" =~ ^[0-9]+$ ]] && (( port >= 1024 && port <= 64000 )) \
+      || die "bad port '$port' for $cc (must be 1024-64000)"
+    [[ " $seen_cc " == *" $cc "* ]]   && die "duplicate country $cc"
+    [[ " $seen_port " == *" $port "* ]] && die "duplicate port $port"
+    seen_cc+=" $cc"; seen_port+=" $port"
+  done < <(read_countries)
+}
+
+# --- per-country config generation -----------------------------------------
+gen_one() {
+  local cc="$1" socks="$2" http=$(( $2 + HTTP_PORT_OFFSET )) dir="$INST_DIR/$1"
+  mkdir -p "$dir/data"
+  python3 - "$BASE_CONFIG" "$dir/config.json" "$cc" "$socks" "$http" "$dir/data" <<'PY'
+import json, sys
+base, out, cc, socks, http, data = sys.argv[1:]
+with open(base) as f:
+    c = json.load(f)
+# Never let the base config widen the listen address or share a datastore.
+for k in ("ListenInterface", "DataStoreDirectory", "MigrateDataStoreDirectory",
+          "MigrateRemoteServerListDownloadFilename"):
+    c.pop(k, None)
+c.update({
+    "EgressRegion": cc,
+    "LocalSocksProxyPort": int(socks),
+    "LocalHttpProxyPort": int(http),
+    "DisableLocalHTTPProxy": True,
+    "DataRootDirectory": data,
+})
+with open(out, "w") as f:
+    json.dump(c, f, indent=2)
+PY
+}
+
+cmd_generate() {
+  need_root
+  [[ -f "$BASE_CONFIG" ]] || die "base config missing: $BASE_CONFIG"
+  validate_countries
+  mkdir -p "$INST_DIR"
+  local cc port wanted=""
+  while read -r cc port; do
+    gen_one "$cc" "$port"; wanted+=" $cc"
+  done < <(read_countries)
+  # stop & drop instances no longer listed
+  for d in "$INST_DIR"/*/; do
+    [[ -d "$d" ]] || continue
+    cc="$(basename "$d")"
+    if [[ " $wanted " != *" $cc "* ]]; then
+      systemctl disable --now "${UNIT}${cc}" >/dev/null 2>&1 || true
+      rm -rf "$d"; c_yel "removed instance $cc"
+    fi
+  done
+  chown -R "$SERVICE_USER:$SERVICE_USER" "$INST_DIR"
+  chmod 750 "$INST_DIR"
+  cmd_firewall_apply
+  cmd_outbounds >/dev/null
+  c_green "configs generated for:$wanted"
+}
+
+# --- service control ---------------------------------------------------------
+each_cc() { read_countries | awk '{print $1}'; }
+
+cmd_start() {
+  need_root
+  local cc; for cc in $(each_cc); do systemctl enable --now "${UNIT}${cc}" >/dev/null; done
+  c_green "started $(each_cc | wc -l) instances"
+}
+cmd_stop() {
+  need_root
+  local cc; for cc in $(each_cc); do systemctl disable --now "${UNIT}${cc}" >/dev/null 2>&1 || true; done
+  c_yel "stopped"
+}
+cmd_restart() {
+  need_root
+  local cc; for cc in $(each_cc); do systemctl restart "${UNIT}${cc}"; done
+  c_green "restarted"
+}
+cmd_apply() { cmd_generate; cmd_start; cmd_restart; }
+
+listening() { ss -Hltn "sport = :$1" 2>/dev/null | awk '{print $4}' | head -n1; }
+
+cmd_status() {
+  printf '%-4s %-7s %-10s %-22s\n' CC PORT SERVICE LISTEN
+  local cc port st l
+  while read -r cc port; do
+    st="$(systemctl is-active "${UNIT}${cc}" 2>/dev/null || true)"
+    l="$(listening "$port")"; [[ -z "$l" ]] && l="-"
+    printf '%-4s %-7s %-10s %-22s\n' "$cc" "$port" "$st" "$l"
+  done < <(read_countries)
+}
+
+# Check that each port really exits from the requested country.
+cmd_test() {
+  local only="${1:-}" cc port out ip got
+  printf '%-4s %-7s %-6s %-40s\n' CC PORT EXIT IP
+  while read -r cc port; do
+    [[ -n "$only" && "${only^^}" != "$cc" ]] && continue
+    out="$(curl -s -m 20 --socks5-hostname "127.0.0.1:$port" \
+           'http://ip-api.com/line/?fields=countryCode,query' 2>/dev/null || true)"
+    got="$(sed -n 1p <<<"$out")"; ip="$(sed -n 2p <<<"$out")"
+    if [[ -z "$got" ]]; then
+      printf '%-4s %-7s ' "$cc" "$port"; c_red "DOWN (not connected yet / region unavailable)"
+    elif [[ "$got" == "$cc" ]]; then
+      printf '%-4s %-7s ' "$cc" "$port"; c_green "$(printf '%-6s %s' "$got" "$ip")"
+    else
+      printf '%-4s %-7s ' "$cc" "$port"; c_yel "$(printf '%-6s %s  (mismatch)' "$got" "$ip")"
+    fi
+  done < <(read_countries)
+}
+
+cmd_logs() {
+  [[ -n "${1:-}" ]] || die "usage: psiphon-outbound logs <CC>"
+  journalctl -u "${UNIT}${1^^}" -n "${2:-100}" --no-pager -o cat
+}
+
+# --- x-ui outbound JSON ------------------------------------------------------
+cmd_outbounds() {
+  local out="$APP_DIR/xui-outbounds.json"
+  read_countries | python3 -c '
+import json, sys
+obs = []
+for line in sys.stdin:
+    cc, port = line.split()
+    obs.append({
+        "tag": "psiphon-" + cc,
+        "protocol": "socks",
+        "settings": {"servers": [{"address": "127.0.0.1", "port": int(port)}]},
+    })
+print(json.dumps(obs, indent=2))
+' | tee "$out"
+  echo >&2; c_green "saved to $out" >&2
+}
+
+# --- countries management ----------------------------------------------------
+cmd_add() {
+  need_root
+  local cc="${1:-}"; cc="${cc^^}"; local port="${2:-}"
+  [[ "$cc" =~ ^[A-Z]{2}$ ]] || die "usage: psiphon-outbound add <CC> [PORT]"
+  read_countries | awk '{print $1}' | grep -qx "$cc" && die "$cc already exists"
+  if [[ -z "$port" ]]; then
+    port=$(( $(read_countries | awk 'BEGIN{m=40000}{if($2>m)m=$2}END{print m}') + 1 ))
+  fi
+  echo "$cc $port" >> "$COUNTRIES_FILE"
+  cmd_generate; systemctl enable --now "${UNIT}${cc}" >/dev/null
+  c_green "added $cc on 127.0.0.1:$port"
+}
+
+cmd_remove() {
+  need_root
+  local cc="${1:-}"; cc="${cc^^}"
+  [[ -n "$cc" ]] || die "usage: psiphon-outbound remove <CC>"
+  sed -i -E "/^\s*${cc}\s+/Id" "$COUNTRIES_FILE"
+  cmd_generate
+}
+
+# --- firewall: defence in depth, ports reachable only via loopback ----------
+fw_ports() {
+  read_countries | awk -v o="$HTTP_PORT_OFFSET" '{print $2; print $2+o}' | sort -n
+}
+
+cmd_firewall_apply() {
+  need_root
+  local ipt p ports; ports="$(fw_ports)"
+  for ipt in iptables ip6tables; do
+    command -v "$ipt" >/dev/null || continue
+    "$ipt" -w -N "$FW_CHAIN" 2>/dev/null || true
+    "$ipt" -w -F "$FW_CHAIN"
+    "$ipt" -w -A "$FW_CHAIN" -i lo -j RETURN
+    for p in $ports; do
+      "$ipt" -w -A "$FW_CHAIN" -p tcp --dport "$p" -j DROP
+      "$ipt" -w -A "$FW_CHAIN" -p udp --dport "$p" -j DROP
+    done
+    "$ipt" -w -C INPUT -j "$FW_CHAIN" 2>/dev/null || "$ipt" -w -I INPUT 1 -j "$FW_CHAIN"
+  done
+}
+
+cmd_firewall_remove() {
+  need_root
+  local ipt
+  for ipt in iptables ip6tables; do
+    command -v "$ipt" >/dev/null || continue
+    while "$ipt" -w -D INPUT -j "$FW_CHAIN" 2>/dev/null; do :; done
+    "$ipt" -w -F "$FW_CHAIN" 2>/dev/null || true
+    "$ipt" -w -X "$FW_CHAIN" 2>/dev/null || true
+  done
+}
+
+cmd_uninstall() {
+  need_root
+  read -rp "Remove psiphon-outbound completely? [y/N] " a
+  [[ "${a,,}" == y ]] || exit 0
+  systemctl list-units --all --plain --no-legend "${UNIT}*" | awk '{print $1}' \
+    | xargs -r -n1 systemctl disable --now >/dev/null 2>&1 || true
+  systemctl disable --now psiphon-outbound-firewall >/dev/null 2>&1 || true
+  cmd_firewall_remove
+  rm -f /etc/systemd/system/psiphon-outbound@.service \
+        /etc/systemd/system/psiphon-outbound-firewall.service \
+        /usr/local/bin/psiphon-outbound
+  systemctl daemon-reload
+  rm -rf "$APP_DIR"
+  userdel "$SERVICE_USER" 2>/dev/null || true
+  c_green "uninstalled"
+}
+
+usage() {
+  cat <<EOF
+psiphon-outbound — per-country Psiphon SOCKS5 proxies on 127.0.0.1
+
+  status                 show every country, its port and service state
+  test [CC]              check real exit country of each port
+  outbounds              print x-ui outbound JSON (also saved to $APP_DIR/xui-outbounds.json)
+  start | stop | restart all instances
+  apply                  regenerate configs from countries.conf and restart
+  add <CC> [PORT]        add a country      (e.g. add TR 40050)
+  remove <CC>            remove a country
+  logs <CC> [N]          last N log lines of one country
+  firewall-apply         (re)apply loopback-only firewall rules
+  uninstall              remove everything
+
+countries file: $COUNTRIES_FILE
+EOF
+}
+
+case "${1:-}" in
+  generate)        cmd_generate ;;
+  start)           cmd_start ;;
+  stop)            cmd_stop ;;
+  restart)         cmd_restart ;;
+  apply)           cmd_apply ;;
+  status)          cmd_status ;;
+  test)            shift; cmd_test "${1:-}" ;;
+  logs)            shift; cmd_logs "$@" ;;
+  outbounds)       cmd_outbounds ;;
+  add)             shift; cmd_add "$@" ;;
+  remove|rm)       shift; cmd_remove "$@" ;;
+  firewall-apply)  cmd_firewall_apply ;;
+  firewall-remove) cmd_firewall_remove ;;
+  uninstall)       cmd_uninstall ;;
+  *)               usage ;;
+esac

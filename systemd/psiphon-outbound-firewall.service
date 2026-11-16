@@ -1,0 +1,13 @@
+[Unit]
+Description=Psiphon outbound - block proxy ports from outside (loopback only)
+After=network-pre.target
+Before=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=true
+ExecStart=/usr/local/bin/psiphon-outbound firewall-apply
+ExecStop=/usr/local/bin/psiphon-outbound firewall-remove
+
+[Install]
+WantedBy=multi-user.target
