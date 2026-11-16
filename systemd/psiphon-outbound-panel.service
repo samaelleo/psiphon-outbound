@@ -1,0 +1,18 @@
+[Unit]
+Description=Psiphon outbound - web panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# root is needed to start/stop the per-country units
+ExecStart=/usr/bin/env python3 /opt/psiphon-outbound/panel/panel.py
+Restart=always
+RestartSec=5
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+
+[Install]
+WantedBy=multi-user.target

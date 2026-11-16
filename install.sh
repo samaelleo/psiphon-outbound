@@ -18,7 +18,7 @@ die()   { red "ERROR: $*" >&2; exit 1; }
 command -v systemctl >/dev/null || die "systemd is required"
 
 # Files edited on Windows may have CRLF line endings - normalise them.
-for f in "$SRC/psiphon-outbound" "$SRC/countries.conf" "$SRC"/systemd/*.service; do
+for f in "$SRC/psiphon-outbound" "$SRC/countries.conf" "$SRC"/systemd/*.service "$SRC/panel/panel.py"; do
   [[ -f "$f" ]] && sed -i 's/\r$//' "$f"
 done
 
@@ -110,6 +110,9 @@ id "$SERVICE_USER" >/dev/null 2>&1 || \
 install -m 755 "$SRC/psiphon-outbound" /usr/local/bin/psiphon-outbound
 install -m 644 "$SRC/systemd/psiphon-outbound@.service"         /etc/systemd/system/
 install -m 644 "$SRC/systemd/psiphon-outbound-firewall.service" /etc/systemd/system/
+install -m 644 "$SRC/systemd/psiphon-outbound-panel.service"    /etc/systemd/system/
+install -d -m 700 "$APP_DIR/panel"
+install -m 700 "$SRC/panel/panel.py" "$APP_DIR/panel/panel.py"
 chown root:"$SERVICE_USER" "$APP_DIR/base.config.json"
 systemctl daemon-reload
 
@@ -119,9 +122,21 @@ systemctl enable --now psiphon-outbound-firewall >/dev/null
 psiphon-outbound start
 psiphon-outbound restart >/dev/null
 
+# ------------------------------------------------------------------ web panel
+python3 "$APP_DIR/panel/panel.py" --setup
+chmod 600 "$APP_DIR/panel.json"
+systemctl enable psiphon-outbound-panel >/dev/null
+systemctl restart psiphon-outbound-panel
+
+PANEL_PORT="$(python3 -c 'import json;print(json.load(open("/opt/psiphon-outbound/panel.json"))["port"])')"
+if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+  red "ufw is active: open the panel port with:  ufw allow ${PANEL_PORT}/tcp"
+fi
+
 green "
 Installed. Instances need ~30-90s to connect. Then:
   psiphon-outbound status       # ports & service state
   psiphon-outbound test         # real exit country per port
   psiphon-outbound outbounds    # JSON to paste into x-ui Outbounds
+  psiphon-outbound panel        # web panel address
 "

@@ -7,7 +7,9 @@ APP_DIR="${APP_DIR:-/opt/psiphon-outbound}"
 BIN="$APP_DIR/bin/psiphon-tunnel-core"
 BASE_CONFIG="$APP_DIR/base.config.json"
 COUNTRIES_FILE="$APP_DIR/countries.conf"
+DISABLED_FILE="$APP_DIR/disabled.conf"
 INST_DIR="$APP_DIR/instances"
+PANEL="$APP_DIR/panel/panel.py"
 SERVICE_USER="psiphon"
 UNIT="psiphon-outbound@"
 HTTP_PORT_OFFSET=1000          # internal HTTP proxy port = socks port + 1000 (loopback only)
@@ -36,6 +38,15 @@ validate_countries() {
     seen_cc+=" $cc"; seen_port+=" $port"
   done < <(read_countries)
 }
+
+# --- enabled / disabled ------------------------------------------------------
+# disabled.conf holds one country code per line; those instances stay stopped
+# (no RAM used) but keep their port and config.
+is_disabled()     { [[ -f "$DISABLED_FILE" ]] && grep -qx "$1" "$DISABLED_FILE"; }
+each_cc()         { read_countries | awk '{print $1}'; }
+each_enabled_cc() { local cc; for cc in $(each_cc); do is_disabled "$cc" || echo "$cc"; done; }
+known_cc()        { each_cc | grep -qx "$1" || die "$1 is not in $COUNTRIES_FILE"; }
+undisable()       { [[ -f "$DISABLED_FILE" ]] && sed -i "/^$1\$/d" "$DISABLED_FILE" || true; }
 
 # --- per-country config generation -----------------------------------------
 gen_one() {
@@ -77,6 +88,7 @@ cmd_generate() {
     cc="$(basename "$d")"
     if [[ " $wanted " != *" $cc "* ]]; then
       systemctl disable --now "${UNIT}${cc}" >/dev/null 2>&1 || true
+      undisable "$cc"
       rm -rf "$d"; c_yel "removed instance $cc"
     fi
   done
@@ -88,24 +100,50 @@ cmd_generate() {
 }
 
 # --- service control ---------------------------------------------------------
-each_cc() { read_countries | awk '{print $1}'; }
-
 cmd_start() {
   need_root
-  local cc; for cc in $(each_cc); do systemctl enable --now "${UNIT}${cc}" >/dev/null; done
-  c_green "started $(each_cc | wc -l) instances"
+  local cc n=0
+  for cc in $(each_cc); do
+    if is_disabled "$cc"; then
+      systemctl disable --now "${UNIT}${cc}" >/dev/null 2>&1 || true
+    else
+      systemctl enable --now "${UNIT}${cc}" >/dev/null; n=$((n + 1))
+    fi
+  done
+  c_green "started $n instances ($(( $(each_cc | wc -l) - n )) disabled)"
 }
 cmd_stop() {
   need_root
-  local cc; for cc in $(each_cc); do systemctl disable --now "${UNIT}${cc}" >/dev/null 2>&1 || true; done
-  c_yel "stopped"
+  local cc; for cc in $(each_cc); do systemctl stop "${UNIT}${cc}" >/dev/null 2>&1 || true; done
+  c_yel "stopped all (they start again on reboot / 'start'; use 'disable' to keep one off)"
 }
 cmd_restart() {
   need_root
-  local cc; for cc in $(each_cc); do systemctl restart "${UNIT}${cc}"; done
+  local cc; for cc in $(each_enabled_cc); do systemctl restart "${UNIT}${cc}"; done
   c_green "restarted"
 }
 cmd_apply() { cmd_generate; cmd_start; cmd_restart; }
+
+cmd_enable() {
+  need_root
+  local cc="${1:-}"; cc="${cc^^}"
+  [[ -n "$cc" ]] || die "usage: psiphon-outbound enable <CC|all>"
+  if [[ "$cc" == ALL ]]; then : > "$DISABLED_FILE"; cmd_start; return; fi
+  known_cc "$cc"; undisable "$cc"
+  systemctl enable --now "${UNIT}${cc}" >/dev/null
+  c_green "enabled $cc"
+}
+
+cmd_disable() {
+  need_root
+  local cc="${1:-}"; cc="${cc^^}"
+  [[ -n "$cc" ]] || die "usage: psiphon-outbound disable <CC|all>"
+  if [[ "$cc" == ALL ]]; then each_cc > "$DISABLED_FILE"; cmd_start; return; fi
+  known_cc "$cc"
+  is_disabled "$cc" || echo "$cc" >> "$DISABLED_FILE"
+  systemctl disable --now "${UNIT}${cc}" >/dev/null 2>&1 || true
+  c_yel "disabled $cc"
+}
 
 listening() { ss -Hltn "sport = :$1" 2>/dev/null | awk '{print $4}' | head -n1; }
 
@@ -113,7 +151,8 @@ cmd_status() {
   printf '%-4s %-7s %-10s %-22s\n' CC PORT SERVICE LISTEN
   local cc port st l
   while read -r cc port; do
-    st="$(systemctl is-active "${UNIT}${cc}" 2>/dev/null || true)"
+    if is_disabled "$cc"; then st="disabled"
+    else st="$(systemctl is-active "${UNIT}${cc}" 2>/dev/null || true)"; fi
     l="$(listening "$port")"; [[ -z "$l" ]] && l="-"
     printf '%-4s %-7s %-10s %-22s\n' "$cc" "$port" "$st" "$l"
   done < <(read_countries)
@@ -125,6 +164,7 @@ cmd_test() {
   printf '%-4s %-7s %-6s %-40s\n' CC PORT EXIT IP
   while read -r cc port; do
     [[ -n "$only" && "${only^^}" != "$cc" ]] && continue
+    if is_disabled "$cc"; then printf '%-4s %-7s OFF\n' "$cc" "$port"; continue; fi
     out="$(curl -s -m 20 --socks5-hostname "127.0.0.1:$port" \
            'http://ip-api.com/line/?fields=countryCode,query' 2>/dev/null || true)"
     got="$(sed -n 1p <<<"$out")"; ip="$(sed -n 2p <<<"$out")"
@@ -171,6 +211,7 @@ cmd_add() {
     port=$(( $(read_countries | awk 'BEGIN{m=40000}{if($2>m)m=$2}END{print m}') + 1 ))
   fi
   echo "$cc $port" >> "$COUNTRIES_FILE"
+  undisable "$cc"
   cmd_generate; systemctl enable --now "${UNIT}${cc}" >/dev/null
   c_green "added $cc on 127.0.0.1:$port"
 }
@@ -180,6 +221,7 @@ cmd_remove() {
   local cc="${1:-}"; cc="${cc^^}"
   [[ -n "$cc" ]] || die "usage: psiphon-outbound remove <CC>"
   sed -i -E "/^\s*${cc}\s+/Id" "$COUNTRIES_FILE"
+  undisable "$cc"
   cmd_generate
 }
 
@@ -215,16 +257,31 @@ cmd_firewall_remove() {
   done
 }
 
+# --- web panel ---------------------------------------------------------------
+cmd_panel() {
+  need_root
+  [[ -f "$PANEL" ]] || die "panel not installed (re-run install.sh)"
+  python3 "$PANEL" --info
+  printf 'service: %s\n' "$(systemctl is-active psiphon-outbound-panel 2>/dev/null || true)"
+}
+cmd_panel_password() {
+  need_root
+  python3 "$PANEL" --reset-password
+  systemctl restart psiphon-outbound-panel
+}
+
 cmd_uninstall() {
   need_root
   read -rp "Remove psiphon-outbound completely? [y/N] " a
   [[ "${a,,}" == y ]] || exit 0
   systemctl list-units --all --plain --no-legend "${UNIT}*" | awk '{print $1}' \
     | xargs -r -n1 systemctl disable --now >/dev/null 2>&1 || true
+  systemctl disable --now psiphon-outbound-panel    >/dev/null 2>&1 || true
   systemctl disable --now psiphon-outbound-firewall >/dev/null 2>&1 || true
   cmd_firewall_remove
   rm -f /etc/systemd/system/psiphon-outbound@.service \
         /etc/systemd/system/psiphon-outbound-firewall.service \
+        /etc/systemd/system/psiphon-outbound-panel.service \
         /usr/local/bin/psiphon-outbound
   systemctl daemon-reload
   rm -rf "$APP_DIR"
@@ -239,11 +296,15 @@ psiphon-outbound — per-country Psiphon SOCKS5 proxies on 127.0.0.1
   status                 show every country, its port and service state
   test [CC]              check real exit country of each port
   outbounds              print x-ui outbound JSON (also saved to $APP_DIR/xui-outbounds.json)
-  start | stop | restart all instances
+  enable <CC|all>        turn a country on  (starts it, survives reboot)
+  disable <CC|all>       turn a country off (stops it, frees its RAM, keeps its port)
+  start | stop | restart all enabled instances
   apply                  regenerate configs from countries.conf and restart
   add <CC> [PORT]        add a country      (e.g. add TR 40050)
   remove <CC>            remove a country
   logs <CC> [N]          last N log lines of one country
+  panel                  show web panel address
+  panel-password         set a new random web panel password
   firewall-apply         (re)apply loopback-only firewall rules
   uninstall              remove everything
 
@@ -257,12 +318,16 @@ case "${1:-}" in
   stop)            cmd_stop ;;
   restart)         cmd_restart ;;
   apply)           cmd_apply ;;
+  enable)          shift; cmd_enable "$@" ;;
+  disable)         shift; cmd_disable "$@" ;;
   status)          cmd_status ;;
   test)            shift; cmd_test "${1:-}" ;;
   logs)            shift; cmd_logs "$@" ;;
   outbounds)       cmd_outbounds ;;
   add)             shift; cmd_add "$@" ;;
   remove|rm)       shift; cmd_remove "$@" ;;
+  panel)           cmd_panel ;;
+  panel-password)  cmd_panel_password ;;
   firewall-apply)  cmd_firewall_apply ;;
   firewall-remove) cmd_firewall_remove ;;
   uninstall)       cmd_uninstall ;;
