@@ -122,6 +122,20 @@ cmd_restart() {
   local cc; for cc in $(each_enabled_cc); do systemctl restart "${UNIT}${cc}"; done
   c_green "restarted"
 }
+cmd_rotate() {
+  need_root
+  local cc="${1:-}"; cc="${cc^^}"
+  [[ -n "$cc" ]] || die "usage: psiphon-outbound rotate <CC>"
+  known_cc "$cc"
+  is_disabled "$cc" && die "$cc is disabled"
+  local data_dir="$INST_DIR/$cc/data"
+  systemctl stop "${UNIT}${cc}" >/dev/null 2>&1 || true
+  mkdir -p "$data_dir"
+  find "$data_dir" -mindepth 1 -delete
+  chown -R "$SERVICE_USER:$SERVICE_USER" "$data_dir"
+  systemctl start "${UNIT}${cc}" >/dev/null
+  c_green "rotated $cc (establishing new connection)"
+}
 cmd_apply() { cmd_generate; cmd_start; cmd_restart; }
 
 cmd_enable() {
@@ -299,6 +313,7 @@ psiphon-outbound — per-country Psiphon SOCKS5 proxies on 127.0.0.1
   enable <CC|all>        turn a country on  (starts it, survives reboot)
   disable <CC|all>       turn a country off (stops it, frees its RAM, keeps its port)
   start | stop | restart all enabled instances
+  rotate <CC>            clear cached server state and reconnect for a new IP
   apply                  regenerate configs from countries.conf and restart
   add <CC> [PORT]        add a country      (e.g. add TR 40050)
   remove <CC>            remove a country
@@ -317,6 +332,7 @@ case "${1:-}" in
   start)           cmd_start ;;
   stop)            cmd_stop ;;
   restart)         cmd_restart ;;
+  rotate)          shift; cmd_rotate "$@" ;;
   apply)           cmd_apply ;;
   enable)          shift; cmd_enable "$@" ;;
   disable)         shift; cmd_disable "$@" ;;

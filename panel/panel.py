@@ -298,6 +298,7 @@ class State:
     def __init__(self):
         self.lock = threading.Lock()
         self.health = {}        # cc -> dict
+        self.gen = {}           # cc -> generation counter to ignore stale checks
         self.pool = ThreadPoolExecutor(max_workers=6)
         self.wake = threading.Event()
         self.events = []        # activity feed shown in the panel
@@ -324,10 +325,14 @@ class State:
                 hh = self.h(cc)
                 if hh["checking"]:
                     continue
+                if source == "auto" and "rotate_from" in hh:
+                    continue
+                if source == "rotate" and "rotate_from" not in hh:
+                    continue
                 hh["checking"] = True
                 hh["checking_since"] = now
                 hh["source"] = source
-                targets.append((cc, port))
+                targets.append((cc, port, self.gen.get(cc, 0)))
             if not targets:
                 return None, 0
             self.job_seq += 1
@@ -335,32 +340,56 @@ class State:
             # A single-country check never hides the progress of a running check-all.
             if len(targets) > 1 or not (self.job and self.job["running"]):
                 self.job = {"id": job_id, "total": len(targets), "done": 0, "running": True,
-                            "source": source, "started": now, "ccs": [c for c, _ in targets],
+                            "source": source, "started": now, "ccs": [c for c, _, _ in targets],
                             "ok": 0, "mismatch": 0, "down": 0}
         if len(targets) > 1 and source != "auto":
             self.event("checkall_start", total=len(targets))
-        for cc, port in targets:
-            self.pool.submit(self.check, cc, port, job_id, source)
+        for cc, port, gen in targets:
+            self.pool.submit(self.check, cc, port, job_id, source, gen)
         return job_id, len(targets)
 
-    def check(self, cc, port, job_id, source):
+    def check(self, cc, port, job_id, source, gen=0):
         try:
             r = probe(port)
         except Exception as e:  # never let a worker die
             r = {"ok": False, "error": str(e)[:200]}
         st = ("ok" if r.get("cc") == cc else "mismatch") if r["ok"] else "down"
         finished = None
+        stale = False
+        recheck_gen = None
+        rotate_ev = None
+        suppress_check_ev = False
         with self.lock:
             hh = self.h(cc)
-            prev = hh.get("last_status")
-            hh["checking"] = False
-            hh.pop("checking_since", None)
-            hh["checked_at"] = int(time.time())
-            hh["last_status"] = st
-            if r["ok"]:
-                hh.update(ok=True, ip=r["ip"], exit_cc=r["cc"], latency=r["latency"], error="", fails=0)
+            if self.gen.get(cc, 0) != gen:
+                stale = True
             else:
-                hh.update(ok=False, ip="", exit_cc="", latency=None, error=r["error"], fails=hh["fails"] + 1)
+                prev = hh.get("last_status")
+                hh["checking"] = False
+                hh.pop("checking_since", None)
+                if r["ok"]:
+                    rotate_from = hh.pop("rotate_from", None)
+                    hh.pop("rotate_tries", None)
+                    hh["checked_at"] = int(time.time())
+                    hh["last_status"] = st
+                    hh.update(ok=True, ip=r["ip"], exit_cc=r["cc"], latency=r["latency"], error="", fails=0)
+                    if rotate_from is not None:
+                        hh["rotate_prev"] = rotate_from
+                        rotate_ev = {"status": st, "ip": r["ip"], "old_ip": rotate_from,
+                                     "exit_cc": r["cc"], "latency": r["latency"]}
+                    else:
+                        hh.pop("rotate_prev", None)
+                elif "rotate_from" in hh and hh.get("rotate_tries", 0) < 1:
+                    hh["rotate_tries"] = hh.get("rotate_tries", 0) + 1
+                    recheck_gen = gen
+                    suppress_check_ev = True
+                else:
+                    hh.pop("rotate_from", None)
+                    hh.pop("rotate_tries", None)
+                    hh.pop("rotate_prev", None)
+                    hh["checked_at"] = int(time.time())
+                    hh["last_status"] = st
+                    hh.update(ok=False, ip="", exit_cc="", latency=None, error=r["error"], fails=hh["fails"] + 1)
             job = self.job
             if job and job["id"] == job_id:
                 job["done"] += 1
@@ -369,14 +398,20 @@ class State:
                     job["running"] = False
                     job["ended"] = int(time.time())
                     finished = dict(job)
+        if recheck_gen is not None:
+            self.check_later(cc, 50, gen=recheck_gen, source="rotate")
+        if stale:
+            return
+        if rotate_ev is not None:
+            self.event("rotate_result", cc, **rotate_ev)
         # manual checks always show up in the activity feed, automatic ones only on change
-        if source != "auto" or prev != st:
+        elif not suppress_check_ev and (source != "auto" or prev != st):
             self.event("check", cc, status=st, ip=r.get("ip", ""), exit_cc=r.get("cc", ""),
                        latency=r.get("latency"), error=r.get("error", ""), auto=source == "auto")
         if finished and finished["total"] > 1 and source != "auto":
             self.event("checkall_done", total=finished["total"], ok=finished["ok"],
                        mismatch=finished["mismatch"], down=finished["down"])
-        if not r["ok"]:
+        if not r["ok"] and not suppress_check_ev:
             self.maybe_heal(cc)
 
     def maybe_heal(self, cc):
@@ -396,8 +431,14 @@ class State:
         run(["systemctl", "restart", UNIT.format(cc)], timeout=60)
         self.event("heal", cc, fails=HEAL_AFTER_FAILS)
 
-    def check_later(self, cc, delay=60):
-        t = threading.Timer(delay, lambda: self.check_many({cc}, source="followup"))
+    def check_later(self, cc, delay=60, gen=None, source="followup"):
+        def fire():
+            if gen is not None:
+                with self.lock:
+                    if self.gen.get(cc, 0) != gen:
+                        return
+            self.check_many({cc}, source=source)
+        t = threading.Timer(delay, fire)
         t.daemon = True
         t.start()
 
@@ -449,6 +490,8 @@ class State:
                     "fails": hh.get("fails", 0), "checked_at": hh.get("checked_at"),
                     "checking": hh.get("checking", False),
                     "checking_since": hh.get("checking_since"),
+                    "rotating": "rotate_from" in hh,
+                    "rotate_prev": hh.get("rotate_prev"),
                 })
             events = list(self.events)
             job = dict(self.job) if self.job else None
@@ -654,11 +697,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if code != 0:
                 return self.send(500, {"error": (err or out).strip()[-300:]})
             with STATE.lock:
+                STATE.gen[cc] = STATE.gen.get(cc, 0) + 1
+                gen = STATE.gen[cc]
                 STATE.health.pop(cc, None)
             STATE.event("toggle", cc, on=on)
             if on:
-                STATE.check_later(cc, 45)
-                STATE.check_later(cc, 120)
+                STATE.check_later(cc, 45, gen=gen)
+                STATE.check_later(cc, 120, gen=gen)
             return self.send(200, {"ok": True})
 
         if sub == "/api/bulk":
@@ -669,6 +714,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             def job():
                 run([CLI, act, "all"], timeout=600)
                 with STATE.lock:
+                    for c, _ in read_countries():
+                        STATE.gen[c] = STATE.gen.get(c, 0) + 1
                     STATE.health.clear()
                 if act == "enable":
                     threading.Timer(90, lambda: STATE.check_many(source="followup")).start()
@@ -687,9 +734,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ValueError("این کشور خاموش است")
             run(["systemctl", "restart", UNIT.format(cc)], timeout=60)
             with STATE.lock:
+                STATE.gen[cc] = STATE.gen.get(cc, 0) + 1
+                gen = STATE.gen[cc]
                 STATE.health.pop(cc, None)
             STATE.event("restart", cc)
-            STATE.check_later(cc, 45)
+            STATE.check_later(cc, 45, gen=gen)
+            return self.send(200, {"ok": True})
+
+        if sub == "/api/rotate":
+            cc = self.cc_arg(data)
+            if cc in read_disabled():
+                raise ValueError("این کشور خاموش است")
+            with STATE.lock:
+                prev_hh = STATE.health.get(cc, {})
+                old_ip = prev_hh.get("ip", "") if prev_hh.get("ok") else ""
+            code, out, err = run([CLI, "rotate", cc], timeout=60)
+            if code != 0:
+                return self.send(500, {"error": (err or out).strip()[-300:]})
+            with STATE.lock:
+                STATE.gen[cc] = STATE.gen.get(cc, 0) + 1
+                gen = STATE.gen[cc]
+                STATE.health[cc] = {"fails": 0, "checking": False, "last_heal": 0,
+                                    "rotate_from": old_ip, "rotate_tries": 0}
+            STATE.event("rotate", cc, old_ip=old_ip)
+            STATE.check_later(cc, 45, gen=gen, source="rotate")
             return self.send(200, {"ok": True})
 
         if sub == "/api/settings":
@@ -1067,6 +1135,7 @@ const I={
  list:'<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
  user:'<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
  wrench:'<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.8-3.8a6 6 0 0 1-7.9 7.9l-6.9 6.9a2.1 2.1 0 0 1-3-3l6.9-6.9a6 6 0 0 1 7.9-7.9z"/>',
+ shuffle:'<path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/>',
 };
 const ic=(n,c="")=>`<svg viewBox="0 0 24 24" class="${c}">${I[n]}</svg>`;
 
@@ -1128,7 +1197,7 @@ async function doLogin(e){
 async function logout(){try{await api("logout",{})}catch(e){}showLogin();}
 
 /* ---------- polling ---------- */
-function anyActive(){const n=Date.now();for(const[k,v]of watch)if(v<n)watch.delete(k);return S&&(S.countries.some(c=>c.checking)||(S.job&&S.job.running)||Object.keys(busy).length||watch.size);}
+function anyActive(){const n=Date.now();for(const[k,v]of watch)if(v<n)watch.delete(k);return S&&(S.countries.some(c=>c.checking||c.rotating)||(S.job&&S.job.running)||Object.keys(busy).length||watch.size);}
 function schedule(){clearTimeout(pollTimer);pollTimer=setTimeout(load,anyActive()?1000:4000);}
 async function load(){
   try{
@@ -1143,11 +1212,12 @@ function detectResults(prev){
   for(const c of S.countries){
     const before=prevChecked[c.cc];
     if(prev&&c.checked_at&&before!==undefined&&c.checked_at!==before){
-      const kind=c.status=="ok"?"ok":c.status=="mismatch"?"warn":"bad";
+      const unchanged=c.status=="ok"&&c.rotate_prev&&c.ip===c.rotate_prev;
+      const kind=c.status=="ok"?(unchanged?"warn":"ok"):c.status=="mismatch"?"warn":"bad";
       hl[c.cc]={kind,until:Date.now()+2600};
       if(watch.has(c.cc)){
         watch.delete(c.cc);
-        if(!(S.job&&S.job.running&&S.job.total>1))toast(resultText(c),kind,5000);
+        if(!(S.job&&S.job.running&&S.job.total>1))toast(resultText(c),kind,5500);
       }
     }
     prevChecked[c.cc]=c.checked_at||null;
@@ -1160,7 +1230,13 @@ function detectResults(prev){
   prevJobRunning=j&&j.running?j:null;
 }
 function resultText(c){
-  if(c.status=="ok")return `<b>${nm(c.cc)}</b> سالم است — <bdi>${esc(c.ip)}</bdi> · <bdi>${c.latency} ms</bdi>`;
+  if(c.status=="ok"){
+    if(c.rotate_prev){
+      if(c.ip!==c.rotate_prev)return `IP <b>${nm(c.cc)}</b> تغییر کرد: <bdi>${esc(c.rotate_prev)}</bdi> &larr; <bdi>${esc(c.ip)}</bdi> · <bdi>${c.latency} ms</bdi>`;
+      return `IP <b>${nm(c.cc)}</b> تغییر نکرد (همچنان <bdi>${esc(c.ip)}</bdi>) — احتمالاً سرور دیگری در دسترس نیست`;
+    }
+    return `<b>${nm(c.cc)}</b> سالم است — <bdi>${esc(c.ip)}</bdi> · <bdi>${c.latency} ms</bdi>`;
+  }
   if(c.status=="mismatch")return `<b>${nm(c.cc)}</b> کار می‌کند ولی از ${flag(c.exit_cc)} ${nm(c.exit_cc)} خارج می‌شود`;
   return `<b>${nm(c.cc)}</b> قطع است${c.error?` — <bdi>${esc(c.error)}</bdi>`:""}`;
 }
@@ -1204,6 +1280,7 @@ function card(c,now){
   if(b)pill=`<span class="pill s-checking">${ic("loader","spin")}${b}</span>`;
   else if(c.checking){const el=c.checking_since?Math.max(0,S.now-c.checking_since):0;
     pill=`<span class="pill s-checking">${ic("loader","spin")}در حال بررسی… <bdi class="num">${el}s</bdi></span>`;}
+  else if(c.rotating&&c.status=="starting")pill=`<span class="pill s-starting">${ic("loader","spin")}در حال تغییر IP…</span>`;
   else pill=`<span class="pill s-${c.status}"><span class="dot"></span>${ST[c.status]||c.status}</span>`;
   const head=`<div class="c-top"><div class="who"><div class="flag">${flag(c.cc)}</div>
       <div><b>${esc(nm(c.cc))}</b><small><bdi>${esc(c.cc)} · 127.0.0.1:${c.port}</bdi></small></div></div>
@@ -1223,6 +1300,7 @@ function card(c,now){
     <div class="c-foot"><span class="meta">بررسی: ${ago(c.checked_at)}${c.fails?` · <span style="color:var(--bad)">${c.fails} خطا</span>`:""} · ری‌استارت: <span class="num">${c.restarts}</span></span>
       <div class="acts">
         <button class="btn sm" onclick="check('${c.cc}')" ${c.checking||b?"disabled":""} title="تست سلامت">${ic(c.checking?"loader":"pulse",c.checking?"spin":"")}تست</button>
+        <button class="btn sm" onclick="rotateIP('${c.cc}')" ${c.checking||c.rotating||b?"disabled":""} title="پاک‌کردن کش سرور و اتصال مجدد برای گرفتن IP جدید">${ic(c.rotating?"loader":"shuffle",c.rotating?"spin":"")}تغییر IP</button>
         <button class="btn sm icon" onclick="restart('${c.cc}')" ${b?"disabled":""} title="ری‌استارت">${ic("refresh")}</button>
         <button class="btn sm icon" onclick="logs('${c.cc}')" title="لاگ">${ic("file")}</button>
       </div></div>
@@ -1258,6 +1336,14 @@ function evView(e){
     case "checkall_done":return[e.down?"c-warn":"c-ok","shield",`بررسی همه تمام شد: ${e.ok} سالم${e.mismatch?`، ${e.mismatch} متفاوت`:""}${e.down?`، ${e.down} قطع`:""}`];
     case "toggle":return[e.on?"c-ok":"c-acc","power",`${n} ${e.on?"روشن شد":"خاموش شد"}`];
     case "restart":return["c-info","refresh",`${n} ری‌استارت شد`];
+    case "rotate":return["c-info","shuffle",`تلاش برای تغییر IP ${n}${e.old_ip?` <small>(از <bdi>${esc(e.old_ip)}</bdi>)</small>`:""}`];
+    case "rotate_result":{
+      if(e.status=="ok"&&e.old_ip){
+        if(e.ip!=e.old_ip)return["c-ok","shuffle",`IP ${n} تغییر کرد: <bdi>${esc(e.old_ip)}</bdi> &larr; <bdi>${esc(e.ip)}</bdi>`];
+        return["c-warn","shuffle",`IP ${n} تغییر نکرد (همچنان <bdi>${esc(e.ip)}</bdi>)`];
+      }
+      if(e.status=="mismatch")return["c-warn","alert",`${n} از ${flag(e.exit_cc)} ${esc(nm(e.exit_cc))} خارج می‌شود (<bdi>${esc(e.ip)}</bdi>)`];
+      return["c-ok","shuffle",`${n} متصل شد — <bdi>${esc(e.ip)} · ${e.latency} ms</bdi>`];}
     case "heal":return["c-warn","wrench",`${n} بعد از ${e.fails} خطای پشت‌سرهم خودکار ری‌استارت شد`];
     case "bulk":return["c-acc","power",`همه‌ی کشورها ${e.action=="enable"?"روشن":"خاموش"} شدند`];
     case "settings":return["c-acc","gear",`تنظیمات ذخیره شد${e.user?" · نام کاربری":""}${e.pw?" · رمز":""}${e.path?" · مسیر":""}`];
@@ -1308,6 +1394,15 @@ async function restart(cc){
   busy[cc]="در حال ری‌استارت…";render();
   try{await api("restart",{cc});toast(`<b>${nm(cc)}</b> ری‌استارت شد — حدود ۴۵ ثانیه بعد خودکار تست می‌شود`,"ok",5000);watch.set(cc,Date.now()+180000);}
   catch(e){toast("خطا: "+esc(e.message),"bad");}
+  delete busy[cc];load();
+}
+async function rotateIP(cc){
+  busy[cc]="در حال تغییر IP…";render();
+  try{
+    await api("rotate",{cc});
+    watch.set(cc,Date.now()+180000);
+    toast(`درخواست تغییر IP برای <b>${nm(cc)}</b> ارسال شد — حدود ۴۵ تا ۹۰ ثانیه بعد تست می‌شود`,"info",5500);
+  }catch(e){toast("خطا: "+esc(e.message),"bad");}
   delete busy[cc];load();
 }
 let logCC=null;
