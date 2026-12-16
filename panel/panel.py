@@ -58,6 +58,12 @@ DEFAULTS = {
     "autoheal": True,
     "cert_file": "",
     "key_file": "",
+    "gemini_api_key": "",
+}
+
+UNSUPPORTED_GOOGLE_CC = {
+    "IR", "RU", "BY", "CN", "HK", "MO", "KP", "SY", "CU",
+    "SD", "SS", "AF", "VE", "MM", "ER", "CF", "SO", "YE", "LY", "ZZ",
 }
 
 
@@ -293,7 +299,7 @@ def probe(port):
     return {"ok": False, "error": err}
 
 
-def _curl_http(port, url, headers=(), timeout=15):
+def _curl_http(port, url, headers=(), timeout=15, data=None):
     cmd = [
         "curl", "-s", "-S", "-m", str(timeout),
         "--socks5-hostname", f"127.0.0.1:{port}",
@@ -301,6 +307,8 @@ def _curl_http(port, url, headers=(), timeout=15):
     ]
     for h in headers:
         cmd.extend(["-H", h])
+    if data is not None:
+        cmd.extend(["-X", "POST", "-d", data])
     cmd.append(url)
     code, out, stderr = run(cmd, timeout=timeout + 5)
     if code != 0:
@@ -311,13 +319,27 @@ def _curl_http(port, url, headers=(), timeout=15):
     return (int(http_s) if http_s.strip().isdigit() else 0), redir.strip(), body, ""
 
 
-def probe_gemini(port):
-    """Check Gemini Web (gemini.google.com) and Gemini API (generativelanguage) via SOCKS."""
+def extract_google_cc(html):
+    """Extract Google's server-detected GeoIP country code from Gemini WIZ_global_data."""
+    m = re.search(r"WIZ_global_data\s*=\s*(\{.*?\});", html, re.S)
+    if not m:
+        return ""
+    try:
+        v = str(json.loads(m.group(1)).get("vXmutd", ""))
+    except Exception:
+        return ""
+    cm = re.search(r'"([A-Z]{2})"', v)
+    return cm.group(1) if cm else ""
+
+
+def probe_gemini(port, api_key=""):
+    """Check Gemini Web (gemini.google.com + Google GeoIP) and Gemini API via SOCKS."""
     ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
           "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
     w_code, w_redir, w_body, w_err = _curl_http(
         port, "https://gemini.google.com/app",
         (f"User-Agent: {ua}", "Accept-Language: en-US,en;q=0.9"))
+    google_cc = ""
     if w_code is None:
         web = {"status": "down", "code": 0, "detail": w_err}
     elif w_code == 403:
@@ -329,17 +351,32 @@ def probe_gemini(port):
         else:
             web = {"status": "geo", "code": w_code, "detail": f"redirect {w_code}"}
     elif w_code == 200:
+        google_cc = extract_google_cc(w_body)
         low = w_body[:32000].lower()
         if ("isn't currently supported" in low or "not available in your country" in low
                 or "available-regions" in low):
-            web = {"status": "geo", "code": 200, "detail": "region blocked"}
+            web = {"status": "geo", "code": 200, "detail": "region blocked", "google_cc": google_cc}
+        elif google_cc in UNSUPPORTED_GOOGLE_CC:
+            web = {"status": "geo", "code": 200,
+                   "detail": f"Google GeoIP: {google_cc}", "google_cc": google_cc}
         else:
-            web = {"status": "ok", "code": 200, "detail": "HTTP 200"}
+            web = {"status": "ok", "code": 200,
+                   "detail": f"Google: {google_cc}" if google_cc else "HTTP 200",
+                   "google_cc": google_cc}
     else:
         web = {"status": "blocked", "code": w_code, "detail": f"HTTP {w_code}"}
 
-    a_code, _, a_body, a_err = _curl_http(
-        port, "https://generativelanguage.googleapis.com/v1beta/models?key=pob_probe")
+    key = (api_key or "").strip()
+    if key:
+        a_code, _, a_body, a_err = _curl_http(
+            port,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:countTokens",
+            (f"x-goog-api-key: {key}", "Content-Type: application/json"),
+            data='{"contents":[{"parts":[{"text":"hi"}]}]}')
+    else:
+        a_code, _, a_body, a_err = _curl_http(
+            port, "https://generativelanguage.googleapis.com/v1beta/models?key=pob_probe")
+
     if a_code is None:
         api = {"status": "down", "code": 0, "detail": a_err}
     else:
@@ -352,10 +389,18 @@ def probe_gemini(port):
             reasons = {d.get("reason", "") for d in e.get("details", []) if isinstance(d, dict)}
         except Exception:
             pass
-        if a_code == 200 or "API_KEY_INVALID" in reasons or "API key not valid" in msg:
-            api = {"status": "ok", "code": a_code, "detail": "OK"}
+        if a_code == 200:
+            api = {"status": "ok", "code": 200, "detail": "OK (key verified)"}
         elif "User location is not supported" in msg or st == "FAILED_PRECONDITION":
             api = {"status": "geo", "code": a_code, "detail": "location unsupported"}
+        elif "API_KEY_INVALID" in reasons or "API key not valid" in msg:
+            if key:
+                api = {"status": "blocked", "code": a_code, "detail": "invalid API key"}
+            elif web["status"] == "geo":
+                api = {"status": "geo", "code": a_code,
+                       "detail": f"Google GeoIP: {google_cc or 'unsupported'}"}
+            else:
+                api = {"status": "ok", "code": a_code, "detail": "GFE OK (no key)"}
         elif a_code == 403:
             api = {"status": "403", "code": 403, "detail": "HTTP 403"}
         else:
@@ -429,7 +474,7 @@ class State:
 
     def check_gemini(self, cc, port, job_id, gen=0):
         try:
-            r = probe_gemini(port)
+            r = probe_gemini(port, CONF.get("gemini_api_key", ""))
         except Exception as e:
             err = str(e)[:160]
             r = {"status": "down",
@@ -659,7 +704,8 @@ class State:
             "psiphon_mem": total_mem,
             "system": meminfo(),
             "settings": {"check_interval": CONF["check_interval"], "autoheal": CONF["autoheal"],
-                         "username": CONF["username"], "base_path": CONF["base_path"]},
+                         "username": CONF["username"], "base_path": CONF["base_path"],
+                         "has_gemini_key": bool(CONF.get("gemini_api_key"))},
             "events": events,
             "job": job,
             "now": int(time.time()),
@@ -965,6 +1011,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             CONF["check_interval"] = int(data["check_interval"])
         if "autoheal" in data:
             CONF["autoheal"] = bool(data["autoheal"])
+        if "gemini_api_key" in data:
+            gk = str(data["gemini_api_key"] or "").strip()
+            CONF["gemini_api_key"] = "" if gk == "__CLEAR__" else gk
         if user_changed:
             CONF["username"] = new_user
         if new_pw:
@@ -1269,6 +1318,10 @@ bdi{unicode-bidi:isolate;direction:ltr}
         <div class="field"><label>ری‌استارت خودکار کشورهای قطع</label>
           <div class="inline" style="height:40px"><span class="hint">بعد از ۳ خطای پشت‌سرهم</span><label class="sw"><input type="checkbox" id="sHeal"><span></span></label></div></div>
       </div>
+      <div class="field"><label>کلید Gemini API <span class="hint">(اختیاری — برای تست دقیق GeoIP روی API)</span></label>
+        <div class="inline" style="gap:8px"><input id="sGemKey" class="ltr" type="password" style="flex:1" autocomplete="off" placeholder="AIza...">
+          <button type="button" class="btn sm" id="btnClrGem" onclick="clearGemKey()" style="display:none">حذف کلید</button></div>
+        <span class="hint" id="sGemHint">بدون کلید فقط خطای 403 لبه گوگل و GeoIP وب‌اپ (vXmutd) بررسی می‌شود.</span></div>
     </div>
     <div class="sec"><h4 id="secAcc"></h4>
       <div class="row2">
@@ -1426,8 +1479,9 @@ function detectResults(prev){
 function gemSubLbl(s){return{ok:"باز",partial:"نیمه‌باز","403":"403",geo:"محدودیت منطقه",blocked:"مسدود",down:"قطع"}[s]||s||"-";}
 function gemText(c){
   const g=c.gemini;if(!g)return "";
-  const w=gemSubLbl(g.web?.status),a=gemSubLbl(g.api?.status);
-  if(g.status=="ok")return `Gemini روی <b>${nm(c.cc)}</b> باز است (وب و API)`;
+  const gcc=g.web?.google_cc?` (${g.web.google_cc})`:"";
+  const w=gemSubLbl(g.web?.status)+gcc,a=gemSubLbl(g.api?.status);
+  if(g.status=="ok")return `Gemini روی <b>${nm(c.cc)}</b> باز است (وب${gcc} و API)`;
   if(g.status=="partial")return `Gemini روی <b>${nm(c.cc)}</b> نیمه‌باز است (وب: ${w} · API: ${a})`;
   return `Gemini روی <b>${nm(c.cc)}</b> مسدود است (وب: ${w} · API: ${a})`;
 }
@@ -1496,7 +1550,9 @@ function card(c,now){
   const g=c.gemini,gBusy=g&&g.checking;
   const gemPart=(lbl,obj)=>{const s=obj&&obj.status;
     const cls=s=="ok"?"lat-g":(s=="403"||s=="down"||s=="blocked"?"lat-r":"lat-y");
-    return `${lbl}: <span class="${cls}">${esc(gemSubLbl(s))}</span>`;};
+    const gcc=obj&&obj.google_cc?` <small>(${esc(obj.google_cc)})</small>`:"";
+    const ttl=obj&&obj.detail?` title="${esc(obj.detail)}"`:"";
+    return `<span${ttl}>${lbl}: <span class="${cls}">${esc(gemSubLbl(s))}${gcc}</span></span>`;};
   const gemVal=gBusy?`<span style="color:var(--info)">در حال بررسی…</span>`
     :(g&&g.checked_at?`${gemPart("وب",g.web)} · ${gemPart("API",g.api)}`:`<span style="color:var(--muted)">بررسی‌نشده</span>`);
   return `<div class="card s-${st}${h}" id="card-${c.cc}">${head}${pill}
@@ -1667,15 +1723,22 @@ async function copyOut(){
   toast("JSON کپی شد","ok");
 }
 function pathPreview(){$("pathPrev").textContent=location.origin+"/"+$("sPath").value.trim().replace(/^\/+|\/+$/g,"")+"/";}
+let clrGem=false;
+function clearGemKey(){clrGem=true;$("sGemKey").value="";$("sGemKey").placeholder="کلید هنگام ذخیره حذف می‌شود";$("btnClrGem").style.display="none";}
 function openSettings(){
   const s=S.settings;$("sInt").value=s.check_interval;$("sHeal").checked=s.autoheal;
   $("sUser").value=s.username;$("sPath").value=s.base_path;$("sPw").value="";$("sCur").value="";$("sErr").textContent="";
+  clrGem=false;$("sGemKey").value="";
+  $("sGemKey").placeholder=s.has_gemini_key?"کلید ذخیره شده است (برای تغییر وارد کنید)":"AIza...";
+  $("btnClrGem").style.display=s.has_gemini_key?"inline-flex":"none";
   pathPreview();$("m-set").classList.add("open");
 }
 async function saveSettings(){
   const b={check_interval:+$("sInt").value,autoheal:$("sHeal").checked,username:$("sUser").value.trim(),
            base_path:$("sPath").value.trim().replace(/^\/+|\/+$/g,""),current_password:$("sCur").value};
   if($("sPw").value)b.new_password=$("sPw").value;
+  const gk=$("sGemKey").value.trim();
+  if(gk)b.gemini_api_key=gk;else if(clrGem)b.gemini_api_key="__CLEAR__";
   const btn=$("btnSave");btn.disabled=true;$("sErr").textContent="";
   try{
     const r=await api("settings",b);

@@ -195,21 +195,31 @@ cmd_test() {
 cmd_gemini() {
   local only="${1:-}" cc port
   only="${only^^}"
-  printf '%-4s %-7s %-12s %-12s %s\n' CC PORT WEB API STATUS
+  printf '%-4s %-7s %-8s %-10s %-10s %s\n' CC PORT GOOGLE WEB API STATUS
   while read -r cc port; do
     [[ -n "$only" && "$only" != "$cc" ]] && continue
     if is_disabled "$cc"; then printf '%-4s %-7s OFF\n' "$cc" "$port"; continue; fi
-    python3 - "$cc" "$port" <<'PY'
-import json, subprocess, sys
+    python3 - "$cc" "$port" "$APP_DIR/panel.json" <<'PY'
+import json, os, re, subprocess, sys
 
-cc, port = sys.argv[1], sys.argv[2]
+cc, port, pconf = sys.argv[1], sys.argv[2], sys.argv[3]
 ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+BAD_CC = {"IR","RU","BY","CN","HK","MO","KP","SY","CU","SD","SS","AF","VE","MM","ER","CF","SO","YE","LY","ZZ"}
 
-def fetch(url, headers=()):
+key = os.environ.get("GEMINI_API_KEY", "").strip()
+if not key:
+    try:
+        key = str(json.load(open(pconf)).get("gemini_api_key", "")).strip()
+    except Exception:
+        pass
+
+def fetch(url, headers=(), data=None):
     cmd = ["curl", "-s", "-S", "-m", "15", "--socks5-hostname", f"127.0.0.1:{port}",
            "-w", "\n%{http_code}\t%{redirect_url}"]
     for h in headers:
         cmd.extend(["-H", h])
+    if data is not None:
+        cmd.extend(["-X", "POST", "-d", data])
     cmd.append(url)
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
@@ -222,27 +232,47 @@ def fetch(url, headers=()):
     code_s, _, redir = meta.partition("\t")
     return (int(code_s) if code_s.strip().isdigit() else 0), redir.strip(), body, ""
 
+def google_cc_of(html):
+    m = re.search(r"WIZ_global_data\s*=\s*(\{.*?\});", html, re.S)
+    if not m:
+        return ""
+    try:
+        v = str(json.loads(m.group(1)).get("vXmutd", ""))
+    except Exception:
+        return ""
+    cm = re.search(r'"([A-Z]{2})"', v)
+    return cm.group(1) if cm else ""
+
 def check_web():
     code, redir, body, err = fetch("https://gemini.google.com/app",
                                    (f"User-Agent: {ua}", "Accept-Language: en-US,en;q=0.9"))
     if code is None:
-        return "DOWN", err
+        return "DOWN", "", err
     if code == 403:
-        return "403", "HTTP 403"
+        return "403", "", "HTTP 403"
     if code in (301, 302, 303, 307, 308):
         low = redir.lower()
         if "accounts.google.com" in low or "gemini.google.com" in low:
-            return "OK", f"HTTP {code}"
-        return "GEO", f"redirect {code}"
+            return "OK", "", f"HTTP {code}"
+        return "GEO", "", f"redirect {code}"
     if code == 200:
+        gcc = google_cc_of(body)
         low = body[:32000].lower()
         if "isn't currently supported" in low or "not available in your country" in low or "available-regions" in low:
-            return "GEO", "region blocked"
-        return "OK", "HTTP 200"
-    return f"HTTP{code}", f"HTTP {code}"
+            return "GEO", gcc, "region blocked"
+        if gcc in BAD_CC:
+            return "GEO", gcc, f"Google GeoIP: {gcc}"
+        return "OK", gcc, (f"Google: {gcc}" if gcc else "HTTP 200")
+    return f"HTTP{code}", "", f"HTTP {code}"
 
-def check_api():
-    code, _, body, err = fetch("https://generativelanguage.googleapis.com/v1beta/models?key=pob_probe")
+def check_api(web_st, gcc):
+    if key:
+        code, _, body, err = fetch(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:countTokens",
+            (f"x-goog-api-key: {key}", "Content-Type: application/json"),
+            data='{"contents":[{"parts":[{"text":"hi"}]}]}')
+    else:
+        code, _, body, err = fetch("https://generativelanguage.googleapis.com/v1beta/models?key=pob_probe")
     if code is None:
         return "DOWN", err
     msg, st, reasons = "", "", set()
@@ -254,23 +284,29 @@ def check_api():
         reasons = {d.get("reason", "") for d in e.get("details", []) if isinstance(d, dict)}
     except Exception:
         pass
-    if code == 200 or "API_KEY_INVALID" in reasons or "API key not valid" in msg:
+    if code == 200:
         return "OK", "OK"
     if "User location is not supported" in msg or st == "FAILED_PRECONDITION":
         return "GEO", "location unsupported"
+    if "API_KEY_INVALID" in reasons or "API key not valid" in msg:
+        if key:
+            return "BADKEY", "invalid API key"
+        if web_st == "GEO":
+            return "GEO", f"Google GeoIP: {gcc or 'unsupported'}"
+        return "OK", "GFE OK"
     if code == 403:
         return "403", "HTTP 403"
     return f"HTTP{code}", (msg or f"HTTP {code}")[:60]
 
-w_st, w_det = check_web()
-a_st, a_det = check_api()
+w_st, gcc, w_det = check_web()
+a_st, a_det = check_api(w_st, gcc)
 if w_st == "OK" and a_st == "OK":
     col, overall = "\033[32m", "OK"
 elif w_st == "OK" or a_st == "OK":
     col, overall = "\033[33m", f"PARTIAL (web={w_det}, api={a_det})"
 else:
     col, overall = "\033[31m", f"BLOCKED (web={w_det}, api={a_det})"
-print(f"{cc:<4} {port:<7} {w_st:<12} {a_st:<12} {col}{overall}\033[0m")
+print(f"{cc:<4} {port:<7} {gcc or '-':<8} {w_st:<10} {a_st:<10} {col}{overall}\033[0m")
 PY
   done < <(read_countries)
 }
