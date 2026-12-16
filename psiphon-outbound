@@ -195,7 +195,7 @@ cmd_test() {
 cmd_gemini() {
   local only="${1:-}" cc port
   only="${only^^}"
-  printf '%-4s %-7s %-8s %-10s %-10s %s\n' CC PORT GOOGLE WEB API STATUS
+  printf '%-4s %-7s %-8s %-9s %-9s %-9s %s\n' CC PORT GOOGLE TRUST WEB API STATUS
   while read -r cc port; do
     [[ -n "$only" && "$only" != "$cc" ]] && continue
     if is_disabled "$cc"; then printf '%-4s %-7s OFF\n' "$cc" "$port"; continue; fi
@@ -205,6 +205,20 @@ import json, os, re, subprocess, sys
 cc, port, pconf = sys.argv[1], sys.argv[2], sys.argv[3]
 ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 BAD_CC = {"IR","RU","BY","CN","HK","MO","KP","SY","CU","SD","SS","AF","VE","MM","ER","CF","SO","YE","LY","ZZ"}
+TERMS_CC = {
+    "germany":"DE","united states":"US","united kingdom":"GB","netherlands":"NL","france":"FR",
+    "canada":"CA","austria":"AT","belgium":"BE","bulgaria":"BG","switzerland":"CH","czechia":"CZ",
+    "czech republic":"CZ","denmark":"DK","estonia":"EE","spain":"ES","finland":"FI","croatia":"HR",
+    "hungary":"HU","ireland":"IE","india":"IN","italy":"IT","japan":"JP","latvia":"LV","norway":"NO",
+    "poland":"PL","portugal":"PT","romania":"RO","serbia":"RS","sweden":"SE","singapore":"SG",
+    "slovakia":"SK","türkiye":"TR","turkey":"TR","united arab emirates":"AE","australia":"AU",
+    "brazil":"BR","south korea":"KR","hong kong":"HK","mexico":"MX","south africa":"ZA",
+    "lithuania":"LT","luxembourg":"LU","greece":"GR","ukraine":"UA","argentina":"AR","chile":"CL",
+    "iran":"IR","russia":"RU","belarus":"BY","china":"CN","north korea":"KP","syria":"SY",
+    "cuba":"CU","sudan":"SD","south sudan":"SS","afghanistan":"AF","venezuela":"VE",
+    "myanmar":"MM","myanmar (burma)":"MM","eritrea":"ER","central african republic":"CF",
+    "somalia":"SO","yemen":"YE","libya":"LY",
+}
 
 key = os.environ.get("GEMINI_API_KEY", "").strip()
 if not key:
@@ -213,8 +227,8 @@ if not key:
     except Exception:
         pass
 
-def fetch(url, headers=(), data=None):
-    cmd = ["curl", "-s", "-S", "-m", "15", "--socks5-hostname", f"127.0.0.1:{port}",
+def fetch(url, headers=(), data=None, timeout=12):
+    cmd = ["curl", "-s", "-S", "-m", str(timeout), "--socks5-hostname", f"127.0.0.1:{port}",
            "-w", "\n%{http_code}\t%{redirect_url}"]
     for h in headers:
         cmd.extend(["-H", h])
@@ -222,7 +236,7 @@ def fetch(url, headers=(), data=None):
         cmd.extend(["-X", "POST", "-d", data])
     cmd.append(url)
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5)
     except subprocess.TimeoutExpired:
         return None, "", "", "timeout"
     if r.returncode != 0:
@@ -245,7 +259,7 @@ def google_cc_of(html):
 
 def check_web():
     code, redir, body, err = fetch("https://gemini.google.com/app",
-                                   (f"User-Agent: {ua}", "Accept-Language: en-US,en;q=0.9"))
+                                   (f"User-Agent: {ua}", "Accept-Language: en-US,en;q=0.9"), timeout=15)
     if code is None:
         return "DOWN", "", err
     if code == 403:
@@ -270,9 +284,9 @@ def check_api(web_st, gcc):
         code, _, body, err = fetch(
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:countTokens",
             (f"x-goog-api-key: {key}", "Content-Type: application/json"),
-            data='{"contents":[{"parts":[{"text":"hi"}]}]}')
+            data='{"contents":[{"parts":[{"text":"hi"}]}]}', timeout=15)
     else:
-        code, _, body, err = fetch("https://generativelanguage.googleapis.com/v1beta/models?key=pob_probe")
+        code, _, body, err = fetch("https://generativelanguage.googleapis.com/v1beta/models?key=pob_probe", timeout=15)
     if code is None:
         return "DOWN", err
     msg, st, reasons = "", "", set()
@@ -298,15 +312,41 @@ def check_api(web_st, gcc):
         return "403", "HTTP 403"
     return f"HTTP{code}", (msg or f"HTTP {code}")[:60]
 
+def check_trust():
+    s_code, s_redir, s_body, s_err = fetch("https://www.google.com/search?q=test&hl=en",
+                                           (f"User-Agent: {ua}", "Accept-Language: en-US,en;q=0.9"))
+    t_code, _, t_body, _ = fetch("https://policies.google.com/terms?hl=en",
+                                 (f"User-Agent: {ua}", "Accept-Language: en-US,en;q=0.9"))
+    t_name, t_cc = "", ""
+    if t_code == 200:
+        m = re.search(r"Country version:\s*</a>\s*([^<\n]+)", t_body)
+        if m:
+            t_name = m.group(1).strip()
+            t_cc = TERMS_CC.get(t_name.lower(), "")
+    s_low = (s_body[:16000] if s_body else "").lower()
+    if (s_code in (429, 403)
+            or (s_code in (301, 302, 303, 307, 308) and "/sorry" in s_redir.lower())
+            or "unusual traffic" in s_low or "/sorry/index" in s_low or "g-recaptcha" in s_low):
+        return "DIRTY", t_cc, f"captcha/HTTP {s_code}"
+    if t_cc in BAD_CC:
+        return "DIRTY", t_cc, f"Terms: {t_name or t_cc}"
+    if s_code is None:
+        return "DOWN", t_cc, s_err
+    if s_code >= 400:
+        return "DIRTY", t_cc, f"Search HTTP {s_code}"
+    return "CLEAN", t_cc, (f"Terms: {t_name}" if t_name else "OK")
+
 w_st, gcc, w_det = check_web()
 a_st, a_det = check_api(w_st, gcc)
-if w_st == "OK" and a_st == "OK":
+t_st, t_cc, t_det = check_trust()
+g_show = gcc or t_cc or "-"
+if w_st == "OK" and a_st == "OK" and t_st != "DIRTY":
     col, overall = "\033[32m", "OK"
 elif w_st == "OK" or a_st == "OK":
-    col, overall = "\033[33m", f"PARTIAL (web={w_det}, api={a_det})"
+    col, overall = "\033[33m", f"PARTIAL (web={w_det}, api={a_det}, trust={t_det})"
 else:
-    col, overall = "\033[31m", f"BLOCKED (web={w_det}, api={a_det})"
-print(f"{cc:<4} {port:<7} {gcc or '-':<8} {w_st:<10} {a_st:<10} {col}{overall}\033[0m")
+    col, overall = "\033[31m", f"BLOCKED (web={w_det}, api={a_det}, trust={t_det})"
+print(f"{cc:<4} {port:<7} {g_show:<8} {t_st:<9} {w_st:<9} {a_st:<9} {col}{overall}\033[0m")
 PY
   done < <(read_countries)
 }

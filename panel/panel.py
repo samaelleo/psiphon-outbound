@@ -66,6 +66,23 @@ UNSUPPORTED_GOOGLE_CC = {
     "SD", "SS", "AF", "VE", "MM", "ER", "CF", "SO", "YE", "LY", "ZZ",
 }
 
+GOOGLE_TERMS_COUNTRY_TO_CC = {
+    "germany": "DE", "united states": "US", "united kingdom": "GB", "netherlands": "NL",
+    "france": "FR", "canada": "CA", "austria": "AT", "belgium": "BE", "bulgaria": "BG",
+    "switzerland": "CH", "czechia": "CZ", "czech republic": "CZ", "denmark": "DK",
+    "estonia": "EE", "spain": "ES", "finland": "FI", "croatia": "HR", "hungary": "HU",
+    "ireland": "IE", "india": "IN", "italy": "IT", "japan": "JP", "latvia": "LV",
+    "norway": "NO", "poland": "PL", "portugal": "PT", "romania": "RO", "serbia": "RS",
+    "sweden": "SE", "singapore": "SG", "slovakia": "SK", "türkiye": "TR", "turkey": "TR",
+    "united arab emirates": "AE", "australia": "AU", "brazil": "BR", "south korea": "KR",
+    "hong kong": "HK", "mexico": "MX", "south africa": "ZA", "lithuania": "LT",
+    "luxembourg": "LU", "greece": "GR", "ukraine": "UA", "argentina": "AR", "chile": "CL",
+    "iran": "IR", "russia": "RU", "belarus": "BY", "china": "CN", "north korea": "KP",
+    "syria": "SY", "cuba": "CU", "sudan": "SD", "south sudan": "SS", "afghanistan": "AF",
+    "venezuela": "VE", "myanmar": "MM", "myanmar (burma)": "MM", "eritrea": "ER",
+    "central african republic": "CF", "somalia": "SO", "yemen": "YE", "libya": "LY",
+}
+
 
 # --------------------------------------------------------------------- config
 def load_conf():
@@ -332,8 +349,18 @@ def extract_google_cc(html):
     return cm.group(1) if cm else ""
 
 
+def extract_terms_country(html):
+    """Extract Country version from policies.google.com/terms -> (name, cc)."""
+    m = re.search(r"Country version:\s*</a>\s*([^<\n]+)", html)
+    if not m:
+        return "", ""
+    name = m.group(1).strip()
+    cc = GOOGLE_TERMS_COUNTRY_TO_CC.get(name.lower(), "")
+    return name, cc
+
+
 def probe_gemini(port, api_key=""):
-    """Check Gemini Web (gemini.google.com + Google GeoIP) and Gemini API via SOCKS."""
+    """Check Gemini Web (gemini.google.com + Google GeoIP), Gemini API, and Google IP Trust via SOCKS."""
     ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
           "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
     w_code, w_redir, w_body, w_err = _curl_http(
@@ -407,16 +434,49 @@ def probe_gemini(port, api_key=""):
             api = {"status": "blocked" if a_code >= 400 else "down",
                    "code": a_code, "detail": (msg or f"HTTP {a_code}")[:120]}
 
-    ws, as_ = web["status"], api["status"]
+    # Google IP reputation / Captcha (/sorry) + Legal Country (policies.google.com/terms)
+    s_code, s_redir, s_body, s_err = _curl_http(
+        port, "https://www.google.com/search?q=test&hl=en",
+        (f"User-Agent: {ua}", "Accept-Language: en-US,en;q=0.9"), timeout=12)
+    t_code, _, t_body, _ = _curl_http(
+        port, "https://policies.google.com/terms?hl=en",
+        (f"User-Agent: {ua}", "Accept-Language: en-US,en;q=0.9"), timeout=12)
+    terms_name, terms_cc = ("", "")
+    if t_code == 200:
+        terms_name, terms_cc = extract_terms_country(t_body)
+
+    s_low = (s_body[:16000] if s_body else "").lower()
+    if (s_code in (429, 403)
+            or (s_code in (301, 302, 303, 307, 308) and "/sorry" in s_redir.lower())
+            or "unusual traffic" in s_low or "/sorry/index" in s_low or "g-recaptcha" in s_low):
+        trust = {"status": "dirty", "code": s_code or 0,
+                 "detail": f"Google Captcha/Block (HTTP {s_code})",
+                 "terms_cc": terms_cc, "terms_name": terms_name}
+    elif terms_cc in UNSUPPORTED_GOOGLE_CC:
+        trust = {"status": "dirty", "code": s_code or t_code or 0,
+                 "detail": f"Google Terms: {terms_name or terms_cc}",
+                 "terms_cc": terms_cc, "terms_name": terms_name}
+    elif s_code is None:
+        trust = {"status": "down", "code": 0, "detail": s_err,
+                 "terms_cc": terms_cc, "terms_name": terms_name}
+    elif s_code >= 400:
+        trust = {"status": "dirty", "code": s_code, "detail": f"Google Search HTTP {s_code}",
+                 "terms_cc": terms_cc, "terms_name": terms_name}
+    else:
+        trust = {"status": "clean", "code": s_code,
+                 "detail": f"Clean ({terms_name})" if terms_name else "Google Search OK",
+                 "terms_cc": terms_cc, "terms_name": terms_name}
+
+    ws, as_, ts = web["status"], api["status"], trust["status"]
     if ws == "ok" and as_ == "ok":
-        overall = "ok"
+        overall = "partial" if ts == "dirty" else "ok"
     elif ws == "ok" or as_ == "ok":
         overall = "partial"
     elif ws == "down" and as_ == "down":
         overall = "down"
     else:
         overall = "blocked"
-    return {"status": overall, "web": web, "api": api}
+    return {"status": overall, "web": web, "api": api, "trust": trust}
 
 
 # ----------------------------------------------------------------- the state
@@ -479,7 +539,8 @@ class State:
             err = str(e)[:160]
             r = {"status": "down",
                  "web": {"status": "down", "code": 0, "detail": err},
-                 "api": {"status": "down", "code": 0, "detail": err}}
+                 "api": {"status": "down", "code": 0, "detail": err},
+                 "trust": {"status": "down", "code": 0, "detail": err}}
         bucket = "ok" if r["status"] == "ok" else ("partial" if r["status"] == "partial" else "blocked")
         finished = None
         stale = False
@@ -496,6 +557,7 @@ class State:
                 gg["status"] = r["status"]
                 gg["web"] = r["web"]
                 gg["api"] = r["api"]
+                gg["trust"] = r["trust"]
             job = self.job
             if job and job["id"] == job_id:
                 job["done"] += 1
@@ -506,7 +568,8 @@ class State:
                     finished = dict(job)
         if stale:
             return
-        self.event("gemini", cc, status=r["status"], web=r["web"]["status"], api=r["api"]["status"])
+        self.event("gemini", cc, status=r["status"], web=r["web"]["status"],
+                   api=r["api"]["status"], trust=r["trust"]["status"])
         if finished and finished["total"] > 1:
             self.event("gemall_done", total=finished["total"], ok=finished["ok"],
                        partial=finished["partial"], blocked=finished["blocked"])
@@ -1172,6 +1235,8 @@ bdi{unicode-bidi:isolate;direction:ltr}
 .m b{display:block;font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .m.wide{grid-column:span 3;display:flex;align-items:center;justify-content:space-between;gap:8px}
 .m.wide b{font-size:13.5px}
+.m.wide.gem{flex-wrap:wrap}
+.m.wide.gem b{white-space:normal;font-size:12px;line-height:1.55}
 .lat-g{color:var(--ok)}.lat-y{color:var(--warn)}.lat-r{color:var(--bad)}
 .err{color:var(--bad);background:var(--bad-soft);border-radius:9px;padding:6px 9px;font-size:12px;direction:ltr;text-align:left;word-break:break-word}
 .c-foot{display:flex;gap:6px;align-items:center;justify-content:space-between;flex-wrap:wrap}
@@ -1476,14 +1541,15 @@ function detectResults(prev){
   }
   prevJobRunning=j&&j.running?j:null;
 }
-function gemSubLbl(s){return{ok:"باز",partial:"نیمه‌باز","403":"403",geo:"محدودیت منطقه",blocked:"مسدود",down:"قطع"}[s]||s||"-";}
+function gemSubLbl(s){return{ok:"باز",partial:"نیمه‌باز","403":"403",geo:"محدودیت منطقه",blocked:"مسدود",down:"قطع",clean:"تمیز",dirty:"کثیف"}[s]||s||"-";}
 function gemText(c){
   const g=c.gemini;if(!g)return "";
   const gcc=g.web?.google_cc?` (${g.web.google_cc})`:"";
-  const w=gemSubLbl(g.web?.status)+gcc,a=gemSubLbl(g.api?.status);
-  if(g.status=="ok")return `Gemini روی <b>${nm(c.cc)}</b> باز است (وب${gcc} و API)`;
-  if(g.status=="partial")return `Gemini روی <b>${nm(c.cc)}</b> نیمه‌باز است (وب: ${w} · API: ${a})`;
-  return `Gemini روی <b>${nm(c.cc)}</b> مسدود است (وب: ${w} · API: ${a})`;
+  const w=gemSubLbl(g.web?.status)+gcc,a=gemSubLbl(g.api?.status),t=g.trust?gemSubLbl(g.trust.status):"";
+  const tr=t?` · IP: ${t}`:"";
+  if(g.status=="ok")return `Gemini روی <b>${nm(c.cc)}</b> باز و تمیز است (وب${gcc} و API)`;
+  if(g.status=="partial")return `Gemini روی <b>${nm(c.cc)}</b> نیمه‌باز/مشکوک است (وب: ${w} · API: ${a}${tr})`;
+  return `Gemini روی <b>${nm(c.cc)}</b> مسدود است (وب: ${w} · API: ${a}${tr})`;
 }
 function resultText(c){
   if(c.status=="ok"){
@@ -1549,19 +1615,20 @@ function card(c,now){
   const exit=c.exit_cc?`<bdi>${flag(c.exit_cc)} ${esc(c.ip)}</bdi>`:"-";
   const g=c.gemini,gBusy=g&&g.checking;
   const gemPart=(lbl,obj)=>{const s=obj&&obj.status;
-    const cls=s=="ok"?"lat-g":(s=="403"||s=="down"||s=="blocked"?"lat-r":"lat-y");
-    const gcc=obj&&obj.google_cc?` <small>(${esc(obj.google_cc)})</small>`:"";
+    const cls=(s=="ok"||s=="clean")?"lat-g":(s=="403"||s=="down"||s=="blocked"||s=="dirty"?"lat-r":"lat-y");
+    const tag=(obj&&obj.google_cc)||(obj&&obj.terms_cc)||"";
+    const gcc=tag?` <small>(${esc(tag)})</small>`:"";
     const ttl=obj&&obj.detail?` title="${esc(obj.detail)}"`:"";
     return `<span${ttl}>${lbl}: <span class="${cls}">${esc(gemSubLbl(s))}${gcc}</span></span>`;};
   const gemVal=gBusy?`<span style="color:var(--info)">در حال بررسی…</span>`
-    :(g&&g.checked_at?`${gemPart("وب",g.web)} · ${gemPart("API",g.api)}`:`<span style="color:var(--muted)">بررسی‌نشده</span>`);
+    :(g&&g.checked_at?`${gemPart("وب",g.web)} · ${gemPart("API",g.api)}${g.trust?` · ${gemPart("IP",g.trust)}`:""}`:`<span style="color:var(--muted)">بررسی‌نشده</span>`);
   return `<div class="card s-${st}${h}" id="card-${c.cc}">${head}${pill}
     <div class="metrics">
       <div class="m wide"><span>IP خروجی</span><b class="num">${exit}</b></div>
       <div class="m"><span>تأخیر</span><b class="num ${latCls(c.latency)}"><bdi>${c.latency!=null?c.latency+" ms":"-"}</bdi></b></div>
       <div class="m"><span>رم</span><b class="num"><bdi>${mb(c.mem)}</bdi></b></div>
       <div class="m"><span>آپتایم</span><b class="num"><bdi>${dur(c.uptime)}</bdi></b></div>
-      <div class="m wide"><span>Gemini</span><b>${gemVal}</b></div>
+      <div class="m wide gem"><span>Gemini</span><b>${gemVal}</b></div>
     </div>
     ${c.error&&!c.checking&&c.status!="ok"&&c.status!="starting"?`<div class="err">${esc(c.error)}</div>`:""}
     <div class="c-foot"><span class="meta">بررسی: ${ago(c.checked_at)}${c.fails?` · <span style="color:var(--bad)">${c.fails} خطا</span>`:""} · ری‌استارت: <span class="num">${c.restarts}</span></span>
@@ -1612,10 +1679,10 @@ function evView(e){
     case "checkall_start":return["c-info","pulse",`بررسی سلامت <b>${e.total}</b> کشور شروع شد`];
     case "checkall_done":return[e.down?"c-warn":"c-ok","shield",`بررسی همه تمام شد: ${e.ok} سالم${e.mismatch?`، ${e.mismatch} متفاوت`:""}${e.down?`، ${e.down} قطع`:""}`];
     case "gemini":{
-      const w=gemSubLbl(e.web),a=gemSubLbl(e.api);
-      if(e.status=="ok")return["c-ok","spark",`Gemini روی ${n} باز است (وب و API)`];
-      if(e.status=="partial")return["c-warn","spark",`Gemini روی ${n} نیمه‌باز است (وب: ${w} · API: ${a})`];
-      return["c-bad","spark",`Gemini روی ${n} مسدود است (وب: ${w} · API: ${a})`];}
+      const w=gemSubLbl(e.web),a=gemSubLbl(e.api),t=e.trust?` · IP: ${gemSubLbl(e.trust)}`:"";
+      if(e.status=="ok")return["c-ok","spark",`Gemini روی ${n} باز و تمیز است (وب و API)`];
+      if(e.status=="partial")return["c-warn","spark",`Gemini روی ${n} نیمه‌باز/مشکوک است (وب: ${w} · API: ${a}${t})`];
+      return["c-bad","spark",`Gemini روی ${n} مسدود است (وب: ${w} · API: ${a}${t})`];}
     case "gemall_start":return["c-info","spark",`بررسی دسترسی Gemini برای <b>${e.total}</b> کشور شروع شد`];
     case "gemall_done":return[e.blocked?"c-warn":"c-ok","spark",`تست Gemini تمام شد: ${e.ok} باز${e.partial?`، ${e.partial} نیمه‌باز`:""}${e.blocked?`، ${e.blocked} مسدود`:""}`];
     case "toggle":return[e.on?"c-ok":"c-acc","power",`${n} ${e.on?"روشن شد":"خاموش شد"}`];
