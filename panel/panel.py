@@ -293,11 +293,93 @@ def probe(port):
     return {"ok": False, "error": err}
 
 
+def _curl_http(port, url, headers=(), timeout=15):
+    cmd = [
+        "curl", "-s", "-S", "-m", str(timeout),
+        "--socks5-hostname", f"127.0.0.1:{port}",
+        "-w", "\n%{http_code}\t%{redirect_url}",
+    ]
+    for h in headers:
+        cmd.extend(["-H", h])
+    cmd.append(url)
+    code, out, stderr = run(cmd, timeout=timeout + 5)
+    if code != 0:
+        err = (stderr.strip().splitlines() or ["connection failed"])[-1][:160]
+        return None, "", "", err
+    body, _, meta = out.rpartition("\n")
+    http_s, _, redir = meta.partition("\t")
+    return (int(http_s) if http_s.strip().isdigit() else 0), redir.strip(), body, ""
+
+
+def probe_gemini(port):
+    """Check Gemini Web (gemini.google.com) and Gemini API (generativelanguage) via SOCKS."""
+    ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+          "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+    w_code, w_redir, w_body, w_err = _curl_http(
+        port, "https://gemini.google.com/app",
+        (f"User-Agent: {ua}", "Accept-Language: en-US,en;q=0.9"))
+    if w_code is None:
+        web = {"status": "down", "code": 0, "detail": w_err}
+    elif w_code == 403:
+        web = {"status": "403", "code": 403, "detail": "HTTP 403"}
+    elif w_code in (301, 302, 303, 307, 308):
+        low = w_redir.lower()
+        if "accounts.google.com" in low or "gemini.google.com" in low:
+            web = {"status": "ok", "code": w_code, "detail": f"HTTP {w_code}"}
+        else:
+            web = {"status": "geo", "code": w_code, "detail": f"redirect {w_code}"}
+    elif w_code == 200:
+        low = w_body[:32000].lower()
+        if ("isn't currently supported" in low or "not available in your country" in low
+                or "available-regions" in low):
+            web = {"status": "geo", "code": 200, "detail": "region blocked"}
+        else:
+            web = {"status": "ok", "code": 200, "detail": "HTTP 200"}
+    else:
+        web = {"status": "blocked", "code": w_code, "detail": f"HTTP {w_code}"}
+
+    a_code, _, a_body, a_err = _curl_http(
+        port, "https://generativelanguage.googleapis.com/v1beta/models?key=pob_probe")
+    if a_code is None:
+        api = {"status": "down", "code": 0, "detail": a_err}
+    else:
+        msg, st, reasons = "", "", set()
+        try:
+            j = json.loads(a_body)
+            e = j.get("error", {}) if isinstance(j, dict) else {}
+            msg = str(e.get("message", ""))
+            st = str(e.get("status", ""))
+            reasons = {d.get("reason", "") for d in e.get("details", []) if isinstance(d, dict)}
+        except Exception:
+            pass
+        if a_code == 200 or "API_KEY_INVALID" in reasons or "API key not valid" in msg:
+            api = {"status": "ok", "code": a_code, "detail": "OK"}
+        elif "User location is not supported" in msg or st == "FAILED_PRECONDITION":
+            api = {"status": "geo", "code": a_code, "detail": "location unsupported"}
+        elif a_code == 403:
+            api = {"status": "403", "code": 403, "detail": "HTTP 403"}
+        else:
+            api = {"status": "blocked" if a_code >= 400 else "down",
+                   "code": a_code, "detail": (msg or f"HTTP {a_code}")[:120]}
+
+    ws, as_ = web["status"], api["status"]
+    if ws == "ok" and as_ == "ok":
+        overall = "ok"
+    elif ws == "ok" or as_ == "ok":
+        overall = "partial"
+    elif ws == "down" and as_ == "down":
+        overall = "down"
+    else:
+        overall = "blocked"
+    return {"status": overall, "web": web, "api": api}
+
+
 # ----------------------------------------------------------------- the state
 class State:
     def __init__(self):
         self.lock = threading.Lock()
         self.health = {}        # cc -> dict
+        self.gemini = {}        # cc -> dict (Gemini Web + API reachability)
         self.gen = {}           # cc -> generation counter to ignore stale checks
         self.pool = ThreadPoolExecutor(max_workers=6)
         self.wake = threading.Event()
@@ -312,6 +394,77 @@ class State:
 
     def h(self, cc):
         return self.health.setdefault(cc, {"fails": 0, "checking": False, "last_heal": 0})
+
+    def g(self, cc):
+        return self.gemini.setdefault(cc, {"checking": False})
+
+    def check_gemini_many(self, ccs=None):
+        """Queue Gemini Web + API checks; returns (job_id, number queued)."""
+        disabled = read_disabled()
+        targets = []
+        now = int(time.time())
+        with self.lock:
+            for cc, port in read_countries():
+                if cc in disabled or (ccs and cc not in ccs):
+                    continue
+                gg = self.g(cc)
+                if gg.get("checking"):
+                    continue
+                gg["checking"] = True
+                gg["checking_since"] = now
+                targets.append((cc, port, self.gen.get(cc, 0)))
+            if not targets:
+                return None, 0
+            self.job_seq += 1
+            job_id = self.job_seq
+            if len(targets) > 1 or not (self.job and self.job["running"]):
+                self.job = {"id": job_id, "kind": "gemini", "total": len(targets), "done": 0,
+                            "running": True, "source": "manual", "started": now,
+                            "ccs": [c for c, _, _ in targets], "ok": 0, "partial": 0, "blocked": 0}
+        if len(targets) > 1:
+            self.event("gemall_start", total=len(targets))
+        for cc, port, gen in targets:
+            self.pool.submit(self.check_gemini, cc, port, job_id, gen)
+        return job_id, len(targets)
+
+    def check_gemini(self, cc, port, job_id, gen=0):
+        try:
+            r = probe_gemini(port)
+        except Exception as e:
+            err = str(e)[:160]
+            r = {"status": "down",
+                 "web": {"status": "down", "code": 0, "detail": err},
+                 "api": {"status": "down", "code": 0, "detail": err}}
+        bucket = "ok" if r["status"] == "ok" else ("partial" if r["status"] == "partial" else "blocked")
+        finished = None
+        stale = False
+        with self.lock:
+            gg = self.g(cc)
+            if self.gen.get(cc, 0) != gen:
+                stale = True
+                gg["checking"] = False
+                gg.pop("checking_since", None)
+            else:
+                gg["checking"] = False
+                gg.pop("checking_since", None)
+                gg["checked_at"] = int(time.time())
+                gg["status"] = r["status"]
+                gg["web"] = r["web"]
+                gg["api"] = r["api"]
+            job = self.job
+            if job and job["id"] == job_id:
+                job["done"] += 1
+                job[bucket] += 1
+                if job["done"] >= job["total"]:
+                    job["running"] = False
+                    job["ended"] = int(time.time())
+                    finished = dict(job)
+        if stale:
+            return
+        self.event("gemini", cc, status=r["status"], web=r["web"]["status"], api=r["api"]["status"])
+        if finished and finished["total"] > 1:
+            self.event("gemall_done", total=finished["total"], ok=finished["ok"],
+                       partial=finished["partial"], blocked=finished["blocked"])
 
     def check_many(self, ccs=None, source="manual"):
         """Queue checks; returns (job_id, number queued)."""
@@ -357,6 +510,7 @@ class State:
         finished = None
         stale = False
         recheck_gen = None
+        recheck_gemini = False
         rotate_ev = None
         suppress_check_ev = False
         with self.lock:
@@ -370,6 +524,7 @@ class State:
                 if r["ok"]:
                     rotate_from = hh.pop("rotate_from", None)
                     hh.pop("rotate_tries", None)
+                    recheck_gemini = bool(hh.pop("recheck_gemini", False))
                     hh["checked_at"] = int(time.time())
                     hh["last_status"] = st
                     hh.update(ok=True, ip=r["ip"], exit_cc=r["cc"], latency=r["latency"], error="", fails=0)
@@ -386,6 +541,7 @@ class State:
                 else:
                     hh.pop("rotate_from", None)
                     hh.pop("rotate_tries", None)
+                    hh.pop("recheck_gemini", None)
                     hh.pop("rotate_prev", None)
                     hh["checked_at"] = int(time.time())
                     hh["last_status"] = st
@@ -402,6 +558,8 @@ class State:
             self.check_later(cc, 50, gen=recheck_gen, source="rotate")
         if stale:
             return
+        if recheck_gemini:
+            self.check_gemini_many({cc})
         if rotate_ev is not None:
             self.event("rotate_result", cc, **rotate_ev)
         # manual checks always show up in the activity feed, automatic ones only on change
@@ -492,6 +650,7 @@ class State:
                     "checking_since": hh.get("checking_since"),
                     "rotating": "rotate_from" in hh,
                     "rotate_prev": hh.get("rotate_prev"),
+                    "gemini": dict(self.gemini[cc]) if cc in self.gemini else None,
                 })
             events = list(self.events)
             job = dict(self.job) if self.job else None
@@ -514,12 +673,15 @@ LOGIN_FAILS = {}                # ip -> [count, locked_until]
 SESS_LOCK = threading.Lock()
 
 
-def outbounds(only_enabled):
+def outbounds(only_enabled, only_gemini=False):
     disabled = read_disabled()
+    with STATE.lock:
+        gem_ok = {cc for cc, g in STATE.gemini.items() if g.get("status") == "ok"}
     return [
         {"tag": f"psiphon-{cc}", "protocol": "socks",
          "settings": {"servers": [{"address": "127.0.0.1", "port": port}]}}
-        for cc, port in read_countries() if not (only_enabled and cc in disabled)
+        for cc, port in read_countries()
+        if not (only_enabled and cc in disabled) and not (only_gemini and cc not in gem_ok)
     ]
 
 
@@ -630,7 +792,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, STATE.snapshot())
         if sub == "/api/outbounds":
             only = q.get("enabled", ["0"])[0] == "1"
-            return self.send(200, outbounds(only))
+            only_gem = q.get("gemini", ["0"])[0] == "1"
+            return self.send(200, outbounds(only, only_gem))
         if sub == "/api/logs":
             cc = q.get("cc", [""])[0].upper()
             if not CC_RE.match(cc):
@@ -700,6 +863,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 STATE.gen[cc] = STATE.gen.get(cc, 0) + 1
                 gen = STATE.gen[cc]
                 STATE.health.pop(cc, None)
+                STATE.gemini.pop(cc, None)
             STATE.event("toggle", cc, on=on)
             if on:
                 STATE.check_later(cc, 45, gen=gen)
@@ -717,6 +881,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     for c, _ in read_countries():
                         STATE.gen[c] = STATE.gen.get(c, 0) + 1
                     STATE.health.clear()
+                    STATE.gemini.clear()
                 if act == "enable":
                     threading.Timer(90, lambda: STATE.check_many(source="followup")).start()
             threading.Thread(target=job, daemon=True).start()
@@ -728,6 +893,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             job_id, n = STATE.check_many(ccs)
             return self.send(200, {"ok": True, "job": job_id, "queued": n})
 
+        if sub == "/api/gemini":
+            ccs = {self.cc_arg(data)} if data.get("cc") else None
+            job_id, n = STATE.check_gemini_many(ccs)
+            return self.send(200, {"ok": True, "job": job_id, "queued": n})
+
         if sub == "/api/restart":
             cc = self.cc_arg(data)
             if cc in read_disabled():
@@ -737,6 +907,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 STATE.gen[cc] = STATE.gen.get(cc, 0) + 1
                 gen = STATE.gen[cc]
                 STATE.health.pop(cc, None)
+                STATE.gemini.pop(cc, None)
             STATE.event("restart", cc)
             STATE.check_later(cc, 45, gen=gen)
             return self.send(200, {"ok": True})
@@ -748,14 +919,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with STATE.lock:
                 prev_hh = STATE.health.get(cc, {})
                 old_ip = prev_hh.get("ip", "") if prev_hh.get("ok") else ""
+                had_gem = cc in STATE.gemini and "checked_at" in STATE.gemini[cc]
             code, out, err = run([CLI, "rotate", cc], timeout=60)
             if code != 0:
                 return self.send(500, {"error": (err or out).strip()[-300:]})
             with STATE.lock:
                 STATE.gen[cc] = STATE.gen.get(cc, 0) + 1
                 gen = STATE.gen[cc]
+                STATE.gemini.pop(cc, None)
                 STATE.health[cc] = {"fails": 0, "checking": False, "last_heal": 0,
-                                    "rotate_from": old_ip, "rotate_tries": 0}
+                                    "rotate_from": old_ip, "rotate_tries": 0,
+                                    "recheck_gemini": had_gem}
             STATE.event("rotate", cc, old_ip=old_ip)
             STATE.check_later(cc, 45, gen=gen, source="rotate")
             return self.send(200, {"ok": True})
@@ -1042,6 +1216,7 @@ bdi{unicode-bidi:isolate;direction:ltr}
       <div><h1>Psiphon Outbound</h1><p id="sub">مدیریت خروجی‌های کشوری سایفون</p></div></div>
     <div class="actions">
       <button class="btn pri" id="btnCheckAll" onclick="checkAll()"></button>
+      <button class="btn" id="btnGemAll" onclick="checkGeminiAll()"></button>
       <button class="btn" onclick="showOutbounds()" id="btnOut"></button>
       <button class="btn" onclick="openSettings()" id="btnSet"></button>
       <button class="btn icon" onclick="toggleTheme()" id="btnTheme" title="تم روشن/تیره"></button>
@@ -1069,8 +1244,11 @@ bdi{unicode-bidi:isolate;direction:ltr}
 <div class="modal" id="m-out"><div class="box">
   <div class="bh"><h3 id="outTitle"></h3><button class="btn icon ghost" onclick="closeM()" id="x1"></button></div>
   <div class="bb">
-    <div class="inline"><span style="color:var(--muted);font-size:13px">این JSON را در x-ui &larr; Xray Configs &larr; Outbounds پیست کنید.</span>
-      <label class="inline" style="gap:8px;font-size:13px">فقط کشورهای روشن<span class="sw"><input type="checkbox" id="onlyEn" onchange="showOutbounds()"><span></span></span></label></div>
+    <div class="inline" style="flex-wrap:wrap"><span style="color:var(--muted);font-size:13px">این JSON را در x-ui &larr; Xray Configs &larr; Outbounds پیست کنید.</span>
+      <div class="inline" style="gap:14px">
+        <label class="inline" style="gap:8px;font-size:13px">فقط کشورهای روشن<span class="sw"><input type="checkbox" id="onlyEn" onchange="showOutbounds()"><span></span></span></label>
+        <label class="inline" style="gap:8px;font-size:13px">فقط Gemini باز<span class="sw"><input type="checkbox" id="onlyGem" onchange="showOutbounds()"><span></span></span></label>
+      </div></div>
     <textarea id="outTxt" readonly></textarea>
   </div>
   <div class="bf"><button class="btn pri" onclick="copyOut()" id="btnCopy"></button><button class="btn" onclick="closeM()">بستن</button></div>
@@ -1136,6 +1314,7 @@ const I={
  user:'<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
  wrench:'<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.8-3.8a6 6 0 0 1-7.9 7.9l-6.9 6.9a2.1 2.1 0 0 1-3-3l6.9-6.9a6 6 0 0 1 7.9-7.9z"/>',
  shuffle:'<path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/>',
+ spark:'<path d="M12 3l1.9 5.3L19 10l-5.1 1.7L12 17l-1.9-5.3L5 10l5.1-1.7z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/>',
 };
 const ic=(n,c="")=>`<svg viewBox="0 0 24 24" class="${c}">${I[n]}</svg>`;
 
@@ -1147,7 +1326,7 @@ SE:"سوئد",SG:"سنگاپور",SK:"اسلواکی",US:"آمریکا",TR:"تر
 HK:"هنگ‌کنگ",MX:"مکزیک",ZA:"آفریقای جنوبی",LT:"لیتوانی",LU:"لوکزامبورگ",GR:"یونان",UA:"اوکراین",AR:"آرژانتین",CL:"شیلی"};
 const ST={ok:"سالم",mismatch:"کشور متفاوت",down:"قطع",failed:"سرویس متوقف",starting:"در حال اتصال",off:"خاموش",unknown:"بررسی نشده",checking:"در حال بررسی"};
 /* watch: countries whose next test result should pop a toast (cc -> give-up time) */
-let S=null,filter="all",busy={},watch=new Map(),prevChecked={},prevJobRunning=null,hl={},pollTimer=null;
+let S=null,filter="all",busy={},watch=new Map(),gemWatch=new Map(),prevChecked={},prevGemChecked={},prevJobRunning=null,hl={},pollTimer=null;
 
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -1197,7 +1376,7 @@ async function doLogin(e){
 async function logout(){try{await api("logout",{})}catch(e){}showLogin();}
 
 /* ---------- polling ---------- */
-function anyActive(){const n=Date.now();for(const[k,v]of watch)if(v<n)watch.delete(k);return S&&(S.countries.some(c=>c.checking||c.rotating)||(S.job&&S.job.running)||Object.keys(busy).length||watch.size);}
+function anyActive(){const n=Date.now();for(const[k,v]of watch)if(v<n)watch.delete(k);for(const[k,v]of gemWatch)if(v<n)gemWatch.delete(k);return S&&(S.countries.some(c=>c.checking||c.rotating||(c.gemini&&c.gemini.checking))||(S.job&&S.job.running)||Object.keys(busy).length||watch.size||gemWatch.size);}
 function schedule(){clearTimeout(pollTimer);pollTimer=setTimeout(load,anyActive()?1000:4000);}
 async function load(){
   try{
@@ -1221,13 +1400,36 @@ function detectResults(prev){
       }
     }
     prevChecked[c.cc]=c.checked_at||null;
+
+    const g=c.gemini,gAt=g&&g.checked_at?g.checked_at:null,gBefore=prevGemChecked[c.cc];
+    if(prev&&gAt&&gBefore!==undefined&&gAt!==gBefore){
+      const gKind=g.status=="ok"?"ok":g.status=="partial"?"warn":"bad";
+      if(gemWatch.has(c.cc)){
+        gemWatch.delete(c.cc);
+        if(!(S.job&&S.job.running&&S.job.total>1&&S.job.kind=="gemini"))toast(gemText(c),gKind,5500);
+      }
+    }
+    prevGemChecked[c.cc]=gAt;
   }
   const j=S.job;
   if(j&&prevJobRunning&&prevJobRunning.id==j.id&&!j.running&&j.total>1&&j.source!="auto"){
-    const bad=j.down,kind=bad?"warn":"ok";
-    toast(`بررسی همه تمام شد: <b>${j.ok}</b> سالم${j.mismatch?`، <b>${j.mismatch}</b> کشور متفاوت`:""}${bad?`، <b>${bad}</b> قطع`:""}`,kind,6000);
+    if(j.kind=="gemini"){
+      const kind=j.blocked?"warn":"ok";
+      toast(`تست Gemini تمام شد: <b>${j.ok}</b> باز${j.partial?`، <b>${j.partial}</b> نیمه‌باز`:""}${j.blocked?`، <b>${j.blocked}</b> مسدود`:""}`,kind,6000);
+    }else{
+      const bad=j.down,kind=bad?"warn":"ok";
+      toast(`بررسی همه تمام شد: <b>${j.ok}</b> سالم${j.mismatch?`، <b>${j.mismatch}</b> کشور متفاوت`:""}${bad?`، <b>${bad}</b> قطع`:""}`,kind,6000);
+    }
   }
   prevJobRunning=j&&j.running?j:null;
+}
+function gemSubLbl(s){return{ok:"باز",partial:"نیمه‌باز","403":"403",geo:"محدودیت منطقه",blocked:"مسدود",down:"قطع"}[s]||s||"-";}
+function gemText(c){
+  const g=c.gemini;if(!g)return "";
+  const w=gemSubLbl(g.web?.status),a=gemSubLbl(g.api?.status);
+  if(g.status=="ok")return `Gemini روی <b>${nm(c.cc)}</b> باز است (وب و API)`;
+  if(g.status=="partial")return `Gemini روی <b>${nm(c.cc)}</b> نیمه‌باز است (وب: ${w} · API: ${a})`;
+  return `Gemini روی <b>${nm(c.cc)}</b> مسدود است (وب: ${w} · API: ${a})`;
 }
 function resultText(c){
   if(c.status=="ok"){
@@ -1257,14 +1459,16 @@ function render(){
     <div class="stat"><div class="ic c-warn">${ic("server")}</div><div style="flex:1"><b class="num"><bdi>${used==null?"-":(used/1073741824).toFixed(2)} / ${gb(sys.total)}</bdi></b>
       <span>رم سرور · ${pct}%</span><div class="meter"><i style="width:${pct}%"></i></div></div></div>`;
   renderJob();
-  const counts={all:C.length,on:on.length,off:C.length-on.length,bad:bad.length};
-  $("seg").innerHTML=[["all","همه"],["on","روشن"],["off","خاموش"],["bad","مشکل‌دار"]].map(([k,l])=>
+  const gemOk=C.filter(c=>c.enabled&&c.gemini&&c.gemini.status=="ok");
+  const counts={all:C.length,on:on.length,off:C.length-on.length,bad:bad.length,gemini:gemOk.length};
+  $("seg").innerHTML=[["all","همه"],["on","روشن"],["gemini","Gemini باز"],["off","خاموش"],["bad","مشکل‌دار"]].map(([k,l])=>
     `<button data-f="${k}" class="${filter==k?"on":""}">${l}<small class="num">${counts[k]}</small></button>`).join("");
   const q=$("q").value.trim().toLowerCase();
   const list=C.filter(c=>{
     if(filter=="on"&&!c.enabled)return false;
     if(filter=="off"&&c.enabled)return false;
     if(filter=="bad"&&!["down","failed","mismatch"].includes(c.status))return false;
+    if(filter=="gemini"&&!(c.enabled&&c.gemini&&c.gemini.status=="ok"))return false;
     if(q&&!(c.cc.toLowerCase().includes(q)||nm(c.cc).includes(q)||String(c.port).includes(q)))return false;
     return true;});
   const now=Date.now();
@@ -1289,17 +1493,25 @@ function card(c,now){
   if(!c.enabled)return `<div class="card off s-off${h}" id="card-${c.cc}">${head}${pill}
       <div class="offnote">خاموش است و رمی مصرف نمی‌کند · پورت <bdi class="num">${c.port}</bdi> رزرو می‌ماند</div></div>`;
   const exit=c.exit_cc?`<bdi>${flag(c.exit_cc)} ${esc(c.ip)}</bdi>`:"-";
+  const g=c.gemini,gBusy=g&&g.checking;
+  const gemPart=(lbl,obj)=>{const s=obj&&obj.status;
+    const cls=s=="ok"?"lat-g":(s=="403"||s=="down"||s=="blocked"?"lat-r":"lat-y");
+    return `${lbl}: <span class="${cls}">${esc(gemSubLbl(s))}</span>`;};
+  const gemVal=gBusy?`<span style="color:var(--info)">در حال بررسی…</span>`
+    :(g&&g.checked_at?`${gemPart("وب",g.web)} · ${gemPart("API",g.api)}`:`<span style="color:var(--muted)">بررسی‌نشده</span>`);
   return `<div class="card s-${st}${h}" id="card-${c.cc}">${head}${pill}
     <div class="metrics">
       <div class="m wide"><span>IP خروجی</span><b class="num">${exit}</b></div>
       <div class="m"><span>تأخیر</span><b class="num ${latCls(c.latency)}"><bdi>${c.latency!=null?c.latency+" ms":"-"}</bdi></b></div>
       <div class="m"><span>رم</span><b class="num"><bdi>${mb(c.mem)}</bdi></b></div>
       <div class="m"><span>آپتایم</span><b class="num"><bdi>${dur(c.uptime)}</bdi></b></div>
+      <div class="m wide"><span>Gemini</span><b>${gemVal}</b></div>
     </div>
     ${c.error&&!c.checking&&c.status!="ok"&&c.status!="starting"?`<div class="err">${esc(c.error)}</div>`:""}
     <div class="c-foot"><span class="meta">بررسی: ${ago(c.checked_at)}${c.fails?` · <span style="color:var(--bad)">${c.fails} خطا</span>`:""} · ری‌استارت: <span class="num">${c.restarts}</span></span>
       <div class="acts">
         <button class="btn sm" onclick="check('${c.cc}')" ${c.checking||b?"disabled":""} title="تست سلامت">${ic(c.checking?"loader":"pulse",c.checking?"spin":"")}تست</button>
+        <button class="btn sm" onclick="checkGemini('${c.cc}')" ${gBusy||b?"disabled":""} title="بررسی دسترسی وب و API جمینی">${ic(gBusy?"loader":"spark",gBusy?"spin":"")}Gemini</button>
         <button class="btn sm" onclick="rotateIP('${c.cc}')" ${c.checking||c.rotating||b?"disabled":""} title="پاک‌کردن کش سرور و اتصال مجدد برای گرفتن IP جدید">${ic(c.rotating?"loader":"shuffle",c.rotating?"spin":"")}تغییر IP</button>
         <button class="btn sm icon" onclick="restart('${c.cc}')" ${b?"disabled":""} title="ری‌استارت">${ic("refresh")}</button>
         <button class="btn sm icon" onclick="logs('${c.cc}')" title="لاگ">${ic("file")}</button>
@@ -1313,14 +1525,23 @@ function renderJob(){
   if(!show){el.className="job";return;}
   const pct=Math.round(j.done/j.total*100);
   const by={};S.countries.forEach(c=>by[c.cc]=c);
+  const isGem=j.kind=="gemini";
   const chips=j.ccs.map(cc=>{const c=by[cc]||{};let cls="run",icn=ic("loader","spin");
-    if(!c.checking&&c.checked_at&&c.checked_at>=j.started){
+    if(isGem){
+      const g=c.gemini;
+      if(g&&!g.checking&&g.checked_at&&g.checked_at>=j.started){
+        cls=g.status=="ok"?"ok":g.status=="partial"?"warn":"bad";icn=ic(cls=="ok"?"check":cls=="warn"?"alert":"x");}
+    }else if(!c.checking&&c.checked_at&&c.checked_at>=j.started){
       cls=c.status=="ok"?"ok":c.status=="mismatch"?"warn":"bad";icn=ic(cls=="ok"?"check":cls=="warn"?"alert":"x");}
     return `<span class="chip ${cls}">${icn}${flag(cc)} ${esc(nm(cc))}</span>`;}).join("");
   el.className="job show"+(j.running?"":" done");
-  el.innerHTML=`<div class="head"><div class="title">${j.running?ic("loader","spin"):ic("check")}
-      ${j.running?"در حال بررسی سلامت کشورها…":"بررسی تمام شد"}</div>
-      <span class="num" style="color:var(--muted)"><bdi>${j.done} / ${j.total}</bdi> · ${j.ok} سالم${j.mismatch?` · ${j.mismatch} متفاوت`:""}${j.down?` · ${j.down} قطع`:""}</span></div>
+  const title=isGem?(j.running?"در حال بررسی دسترسی Gemini…":"تست Gemini تمام شد")
+    :(j.running?"در حال بررسی سلامت کشورها…":"بررسی تمام شد");
+  const summary=isGem
+    ?`<bdi>${j.done} / ${j.total}</bdi> · ${j.ok} باز${j.partial?` · ${j.partial} نیمه‌باز`:""}${j.blocked?` · ${j.blocked} مسدود`:""}`
+    :`<bdi>${j.done} / ${j.total}</bdi> · ${j.ok} سالم${j.mismatch?` · ${j.mismatch} متفاوت`:""}${j.down?` · ${j.down} قطع`:""}`;
+  el.innerHTML=`<div class="head"><div class="title">${j.running?ic("loader","spin"):ic("check")}${title}</div>
+      <span class="num" style="color:var(--muted)">${summary}</span></div>
     <div class="bar"><i style="width:${pct}%"></i></div><div class="chips">${chips}</div>`;
 }
 
@@ -1334,6 +1555,13 @@ function evView(e){
       return["c-bad","x",`${n} قطع است${tag}<br><small><bdi>${esc(e.error)}</bdi></small>`];}
     case "checkall_start":return["c-info","pulse",`بررسی سلامت <b>${e.total}</b> کشور شروع شد`];
     case "checkall_done":return[e.down?"c-warn":"c-ok","shield",`بررسی همه تمام شد: ${e.ok} سالم${e.mismatch?`، ${e.mismatch} متفاوت`:""}${e.down?`، ${e.down} قطع`:""}`];
+    case "gemini":{
+      const w=gemSubLbl(e.web),a=gemSubLbl(e.api);
+      if(e.status=="ok")return["c-ok","spark",`Gemini روی ${n} باز است (وب و API)`];
+      if(e.status=="partial")return["c-warn","spark",`Gemini روی ${n} نیمه‌باز است (وب: ${w} · API: ${a})`];
+      return["c-bad","spark",`Gemini روی ${n} مسدود است (وب: ${w} · API: ${a})`];}
+    case "gemall_start":return["c-info","spark",`بررسی دسترسی Gemini برای <b>${e.total}</b> کشور شروع شد`];
+    case "gemall_done":return[e.blocked?"c-warn":"c-ok","spark",`تست Gemini تمام شد: ${e.ok} باز${e.partial?`، ${e.partial} نیمه‌باز`:""}${e.blocked?`، ${e.blocked} مسدود`:""}`];
     case "toggle":return[e.on?"c-ok":"c-acc","power",`${n} ${e.on?"روشن شد":"خاموش شد"}`];
     case "restart":return["c-info","refresh",`${n} ری‌استارت شد`];
     case "rotate":return["c-info","shuffle",`تلاش برای تغییر IP ${n}${e.old_ip?` <small>(از <bdi>${esc(e.old_ip)}</bdi>)</small>`:""}`];
@@ -1389,6 +1617,22 @@ async function checkAll(){
   }catch(e){toast("خطا: "+esc(e.message),"bad");}
   b.disabled=false;
 }
+async function checkGemini(cc){
+  try{const r=await api("gemini",{cc});
+    if(r.queued){gemWatch.set(cc,Date.now()+120000);toast(`بررسی Gemini برای <b>${nm(cc)}</b> شروع شد…`,"info",2500);}
+    else toast(`تست Gemini برای <b>${nm(cc)}</b> در حال انجام است`,"info");
+    load();
+  }catch(e){toast("خطا: "+esc(e.message),"bad");}
+}
+async function checkGeminiAll(){
+  const b=$("btnGemAll");b.disabled=true;
+  try{const r=await api("gemini",{});
+    if(r.queued){S&&S.countries.forEach(c=>c.enabled&&gemWatch.set(c.cc,Date.now()+120000));toast(`بررسی Gemini برای <b>${r.queued}</b> کشور شروع شد…`,"info",2500);}
+    else toast("کشور روشنی برای تست نیست یا همه در حال بررسی‌اند","warn");
+    await load();
+  }catch(e){toast("خطا: "+esc(e.message),"bad");}
+  b.disabled=false;
+}
 async function restart(cc){
   if(!confirm(`سرویس ${nm(cc)} ری‌استارت شود؟`))return;
   busy[cc]="در حال ری‌استارت…";render();
@@ -1414,7 +1658,7 @@ async function logs(cc){
 }
 async function showOutbounds(){
   $("m-out").classList.add("open");
-  try{const j=await api("outbounds?enabled="+($("onlyEn").checked?1:0));$("outTxt").value=JSON.stringify(j,null,2);}
+  try{const j=await api("outbounds?enabled="+($("onlyEn").checked?1:0)+"&gemini="+($("onlyGem").checked?1:0));$("outTxt").value=JSON.stringify(j,null,2);}
   catch(e){$("outTxt").value=e.message;}
 }
 async function copyOut(){
@@ -1451,6 +1695,7 @@ document.addEventListener("visibilitychange",()=>{if(!document.hidden&&S)load();
 /* ---------- static bits ---------- */
 $("brandLogo").innerHTML=ic("globe");$("loginLogo").innerHTML=ic("globe");
 $("btnCheckAll").innerHTML=ic("pulse")+'<span class="l">تست همه</span>';
+$("btnGemAll").innerHTML=ic("spark")+'<span class="l">تست Gemini</span>';
 $("btnOut").innerHTML=ic("code")+'<span class="l">Outbounds</span>';
 $("btnSet").innerHTML=ic("gear")+'<span class="l">تنظیمات</span>';
 $("btnOutLog").innerHTML=ic("logout");

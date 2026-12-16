@@ -192,6 +192,89 @@ cmd_test() {
   done < <(read_countries)
 }
 
+cmd_gemini() {
+  local only="${1:-}" cc port
+  only="${only^^}"
+  printf '%-4s %-7s %-12s %-12s %s\n' CC PORT WEB API STATUS
+  while read -r cc port; do
+    [[ -n "$only" && "$only" != "$cc" ]] && continue
+    if is_disabled "$cc"; then printf '%-4s %-7s OFF\n' "$cc" "$port"; continue; fi
+    python3 - "$cc" "$port" <<'PY'
+import json, subprocess, sys
+
+cc, port = sys.argv[1], sys.argv[2]
+ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+def fetch(url, headers=()):
+    cmd = ["curl", "-s", "-S", "-m", "15", "--socks5-hostname", f"127.0.0.1:{port}",
+           "-w", "\n%{http_code}\t%{redirect_url}"]
+    for h in headers:
+        cmd.extend(["-H", h])
+    cmd.append(url)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        return None, "", "", "timeout"
+    if r.returncode != 0:
+        err = (r.stderr.strip().splitlines() or ["error"])[-1][:60]
+        return None, "", "", err
+    body, _, meta = r.stdout.rpartition("\n")
+    code_s, _, redir = meta.partition("\t")
+    return (int(code_s) if code_s.strip().isdigit() else 0), redir.strip(), body, ""
+
+def check_web():
+    code, redir, body, err = fetch("https://gemini.google.com/app",
+                                   (f"User-Agent: {ua}", "Accept-Language: en-US,en;q=0.9"))
+    if code is None:
+        return "DOWN", err
+    if code == 403:
+        return "403", "HTTP 403"
+    if code in (301, 302, 303, 307, 308):
+        low = redir.lower()
+        if "accounts.google.com" in low or "gemini.google.com" in low:
+            return "OK", f"HTTP {code}"
+        return "GEO", f"redirect {code}"
+    if code == 200:
+        low = body[:32000].lower()
+        if "isn't currently supported" in low or "not available in your country" in low or "available-regions" in low:
+            return "GEO", "region blocked"
+        return "OK", "HTTP 200"
+    return f"HTTP{code}", f"HTTP {code}"
+
+def check_api():
+    code, _, body, err = fetch("https://generativelanguage.googleapis.com/v1beta/models?key=pob_probe")
+    if code is None:
+        return "DOWN", err
+    msg, st, reasons = "", "", set()
+    try:
+        j = json.loads(body)
+        e = j.get("error", {}) if isinstance(j, dict) else {}
+        msg = str(e.get("message", ""))
+        st = str(e.get("status", ""))
+        reasons = {d.get("reason", "") for d in e.get("details", []) if isinstance(d, dict)}
+    except Exception:
+        pass
+    if code == 200 or "API_KEY_INVALID" in reasons or "API key not valid" in msg:
+        return "OK", "OK"
+    if "User location is not supported" in msg or st == "FAILED_PRECONDITION":
+        return "GEO", "location unsupported"
+    if code == 403:
+        return "403", "HTTP 403"
+    return f"HTTP{code}", (msg or f"HTTP {code}")[:60]
+
+w_st, w_det = check_web()
+a_st, a_det = check_api()
+if w_st == "OK" and a_st == "OK":
+    col, overall = "\033[32m", "OK"
+elif w_st == "OK" or a_st == "OK":
+    col, overall = "\033[33m", f"PARTIAL (web={w_det}, api={a_det})"
+else:
+    col, overall = "\033[31m", f"BLOCKED (web={w_det}, api={a_det})"
+print(f"{cc:<4} {port:<7} {w_st:<12} {a_st:<12} {col}{overall}\033[0m")
+PY
+  done < <(read_countries)
+}
+
 cmd_logs() {
   [[ -n "${1:-}" ]] || die "usage: psiphon-outbound logs <CC>"
   journalctl -u "${UNIT}${1^^}" -n "${2:-100}" --no-pager -o cat
@@ -309,6 +392,7 @@ psiphon-outbound — per-country Psiphon SOCKS5 proxies on 127.0.0.1
 
   status                 show every country, its port and service state
   test [CC]              check real exit country of each port
+  gemini [CC]            check Gemini Web & API access (detect 403 / region block)
   outbounds              print x-ui outbound JSON (also saved to $APP_DIR/xui-outbounds.json)
   enable <CC|all>        turn a country on  (starts it, survives reboot)
   disable <CC|all>       turn a country off (stops it, frees its RAM, keeps its port)
@@ -338,6 +422,7 @@ case "${1:-}" in
   disable)         shift; cmd_disable "$@" ;;
   status)          cmd_status ;;
   test)            shift; cmd_test "${1:-}" ;;
+  gemini)          shift; cmd_gemini "${1:-}" ;;
   logs)            shift; cmd_logs "$@" ;;
   outbounds)       cmd_outbounds ;;
   add)             shift; cmd_add "$@" ;;
