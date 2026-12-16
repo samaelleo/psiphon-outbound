@@ -399,45 +399,63 @@ def probe_gemini(port, api_key=""):
         web = {"status": "blocked", "code": w_code, "detail": f"HTTP {w_code}"}
 
     key = (api_key or "").strip()
-    if key:
-        a_code, _, a_body, a_err = _curl_http(
-            port,
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:countTokens",
-            (f"x-goog-api-key: {key}", "Content-Type: application/json"),
-            data='{"contents":[{"parts":[{"text":"hi"}]}]}')
-    else:
-        a_code, _, a_body, a_err = _curl_http(
-            port, "https://generativelanguage.googleapis.com/v1beta/models?key=pob_probe")
 
-    if a_code is None:
-        api = {"status": "down", "code": 0, "detail": a_err}
-    else:
+    def _classify_api(code, body, err):
+        if code is None:
+            return {"status": "down", "code": 0, "detail": err}, None
+        j = None
         msg, st, reasons = "", "", set()
         try:
-            j = json.loads(a_body)
+            j = json.loads(body)
             e = j.get("error", {}) if isinstance(j, dict) else {}
             msg = str(e.get("message", ""))
             st = str(e.get("status", ""))
             reasons = {d.get("reason", "") for d in e.get("details", []) if isinstance(d, dict)}
         except Exception:
             pass
-        if a_code == 200:
-            api = {"status": "ok", "code": 200, "detail": "OK (key verified)"}
-        elif "User location is not supported" in msg or st == "FAILED_PRECONDITION":
-            api = {"status": "geo", "code": a_code, "detail": "location unsupported"}
-        elif "API_KEY_INVALID" in reasons or "API key not valid" in msg:
+        if code == 200:
+            return {"status": "ok", "code": 200, "detail": "OK (key verified)"}, j
+        if "User location is not supported" in msg or st == "FAILED_PRECONDITION":
+            return {"status": "geo", "code": code, "detail": "location unsupported"}, j
+        if "API_KEY_INVALID" in reasons or "API key not valid" in msg:
             if key:
-                api = {"status": "blocked", "code": a_code, "detail": "invalid API key"}
-            elif web["status"] == "geo":
-                api = {"status": "geo", "code": a_code,
-                       "detail": f"Google GeoIP: {google_cc or 'unsupported'}"}
-            else:
-                api = {"status": "ok", "code": a_code, "detail": "GFE OK (no key)"}
-        elif a_code == 403:
-            api = {"status": "403", "code": 403, "detail": "HTTP 403"}
-        else:
-            api = {"status": "blocked" if a_code >= 400 else "down",
-                   "code": a_code, "detail": (msg or f"HTTP {a_code}")[:120]}
+                return {"status": "badkey", "code": code, "detail": "invalid API key"}, j
+            if web["status"] == "geo":
+                return {"status": "geo", "code": code,
+                        "detail": f"Google GeoIP: {google_cc or 'unsupported'}"}, j
+            return {"status": "ok", "code": code, "detail": "GFE OK (no key)"}, j
+        if code == 403:
+            return {"status": "403", "code": 403, "detail": "HTTP 403"}, j
+        return {"status": "blocked" if code >= 400 else "down",
+                "code": code, "detail": (msg or f"HTTP {code}")[:120]}, j
+
+    if key:
+        a_code, _, a_body, a_err = _curl_http(
+            port, "https://generativelanguage.googleapis.com/v1beta/models?pageSize=20",
+            (f"x-goog-api-key: {key}",))
+        api, parsed = _classify_api(a_code, a_body, a_err)
+        if api["status"] == "ok" and isinstance(parsed, dict):
+            model_name = ""
+            for m in parsed.get("models", []):
+                if not isinstance(m, dict):
+                    continue
+                name = str(m.get("name", ""))
+                methods = m.get("supportedGenerationMethods", [])
+                if name.startswith("models/gemini") and ("countTokens" in methods or "generateContent" in methods):
+                    model_name = name
+                    break
+            if model_name:
+                c_code, _, c_body, c_err = _curl_http(
+                    port, f"https://generativelanguage.googleapis.com/v1beta/{model_name}:countTokens",
+                    (f"x-goog-api-key: {key}", "Content-Type: application/json"),
+                    data='{"contents":[{"parts":[{"text":"hi"}]}]}')
+                api, _ = _classify_api(c_code, c_body, c_err)
+                if api["status"] == "ok":
+                    api["detail"] = f"OK ({model_name.split('/')[-1]})"
+    else:
+        a_code, _, a_body, a_err = _curl_http(
+            port, "https://generativelanguage.googleapis.com/v1beta/models?key=pob_probe")
+        api, _ = _classify_api(a_code, a_body, a_err)
 
     # Google IP reputation / Captcha (/sorry) + Legal Country (policies.google.com/terms)
     s_code, s_redir, s_body, s_err = _curl_http(
@@ -589,7 +607,8 @@ class State:
             self.event("gemall_done", total=finished["total"], ok=finished["ok"],
                        partial=finished["partial"], blocked=finished["blocked"])
         if source in ("auto", "auto_rotate") and r["status"] in ("blocked", "partial"):
-            self.maybe_gemini_rotate(cc, r["status"])
+            if not (r["api"]["status"] == "badkey" and r["web"]["status"] == "ok" and r["trust"]["status"] != "dirty"):
+                self.maybe_gemini_rotate(cc, r["status"])
 
     def maybe_gemini_rotate(self, cc, gem_status):
         if not CONF.get("auto_gemini_rotate") or cc in read_disabled():
@@ -1647,7 +1666,7 @@ function detectResults(prev){
   }
   prevJobRunning=j&&j.running?j:null;
 }
-function gemSubLbl(s){return{ok:"باز",partial:"نیمه‌باز","403":"403",geo:"محدودیت منطقه",blocked:"مسدود",down:"قطع",clean:"تمیز",dirty:"کثیف"}[s]||s||"-";}
+function gemSubLbl(s){return{ok:"باز",partial:"نیمه‌باز","403":"403",geo:"محدودیت منطقه",blocked:"مسدود",badkey:"کلید نامعتبر",down:"قطع",clean:"تمیز",dirty:"کثیف"}[s]||s||"-";}
 function gemText(c){
   const g=c.gemini;if(!g)return "";
   const gcc=g.web?.google_cc?` (${g.web.google_cc})`:"";

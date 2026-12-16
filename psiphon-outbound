@@ -280,37 +280,60 @@ def check_web():
     return f"HTTP{code}", "", f"HTTP {code}"
 
 def check_api(web_st, gcc):
+    def classify(code, body, err):
+        if code is None:
+            return "DOWN", err, None
+        j = None
+        msg, st, reasons = "", "", set()
+        try:
+            j = json.loads(body)
+            e = j.get("error", {}) if isinstance(j, dict) else {}
+            msg = str(e.get("message", ""))
+            st = str(e.get("status", ""))
+            reasons = {d.get("reason", "") for d in e.get("details", []) if isinstance(d, dict)}
+        except Exception:
+            pass
+        if code == 200:
+            return "OK", "OK", j
+        if "User location is not supported" in msg or st == "FAILED_PRECONDITION":
+            return "GEO", "location unsupported", j
+        if "API_KEY_INVALID" in reasons or "API key not valid" in msg:
+            if key:
+                return "BADKEY", "invalid API key", j
+            if web_st == "GEO":
+                return "GEO", f"Google GeoIP: {gcc or 'unsupported'}", j
+            return "OK", "GFE OK", j
+        if code == 403:
+            return "403", "HTTP 403", j
+        return f"HTTP{code}", (msg or f"HTTP {code}")[:60], j
+
     if key:
         code, _, body, err = fetch(
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:countTokens",
-            (f"x-goog-api-key: {key}", "Content-Type: application/json"),
-            data='{"contents":[{"parts":[{"text":"hi"}]}]}', timeout=15)
-    else:
-        code, _, body, err = fetch("https://generativelanguage.googleapis.com/v1beta/models?key=pob_probe", timeout=15)
-    if code is None:
-        return "DOWN", err
-    msg, st, reasons = "", "", set()
-    try:
-        j = json.loads(body)
-        e = j.get("error", {}) if isinstance(j, dict) else {}
-        msg = str(e.get("message", ""))
-        st = str(e.get("status", ""))
-        reasons = {d.get("reason", "") for d in e.get("details", []) if isinstance(d, dict)}
-    except Exception:
-        pass
-    if code == 200:
-        return "OK", "OK"
-    if "User location is not supported" in msg or st == "FAILED_PRECONDITION":
-        return "GEO", "location unsupported"
-    if "API_KEY_INVALID" in reasons or "API key not valid" in msg:
-        if key:
-            return "BADKEY", "invalid API key"
-        if web_st == "GEO":
-            return "GEO", f"Google GeoIP: {gcc or 'unsupported'}"
-        return "OK", "GFE OK"
-    if code == 403:
-        return "403", "HTTP 403"
-    return f"HTTP{code}", (msg or f"HTTP {code}")[:60]
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=20",
+            (f"x-goog-api-key: {key}",), timeout=15)
+        st, det, parsed = classify(code, body, err)
+        if st == "OK" and isinstance(parsed, dict):
+            model_name = ""
+            for m in parsed.get("models", []):
+                if not isinstance(m, dict):
+                    continue
+                name = str(m.get("name", ""))
+                methods = m.get("supportedGenerationMethods", [])
+                if name.startswith("models/gemini") and ("countTokens" in methods or "generateContent" in methods):
+                    model_name = name
+                    break
+            if model_name:
+                c_code, _, c_body, c_err = fetch(
+                    f"https://generativelanguage.googleapis.com/v1beta/{model_name}:countTokens",
+                    (f"x-goog-api-key: {key}", "Content-Type: application/json"),
+                    data='{"contents":[{"parts":[{"text":"hi"}]}]}', timeout=15)
+                st, det, _ = classify(c_code, c_body, c_err)
+                if st == "OK":
+                    det = f"OK ({model_name.split('/')[-1]})"
+        return st, det
+    code, _, body, err = fetch("https://generativelanguage.googleapis.com/v1beta/models?key=pob_probe", timeout=15)
+    st, det, _ = classify(code, body, err)
+    return st, det
 
 def check_trust():
     s_code, s_redir, s_body, s_err = fetch("https://www.google.com/search?q=test&hl=en",
