@@ -43,6 +43,8 @@ PATH_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 STARTUP_GRACE = 120          # seconds a fresh instance gets before "down" counts
 HEAL_AFTER_FAILS = 3         # consecutive failed checks before auto-restart
 HEAL_COOLDOWN = 600          # min seconds between two auto-restarts of one country
+GEM_ROTATE_MAX = 3           # max consecutive auto-rotates for Gemini per cycle
+GEM_ROTATE_COOLDOWN = 3600   # cooldown seconds after exhausting GEM_ROTATE_MAX
 SESSION_TTL = 7 * 86400
 MAX_BODY = 64 * 1024
 MAX_EVENTS = 60
@@ -59,6 +61,9 @@ DEFAULTS = {
     "cert_file": "",
     "key_file": "",
     "gemini_api_key": "",
+    "auto_gemini": False,
+    "gemini_interval": 1800,
+    "auto_gemini_rotate": False,
 }
 
 UNSUPPORTED_GOOGLE_CC = {
@@ -488,6 +493,7 @@ class State:
         self.gen = {}           # cc -> generation counter to ignore stale checks
         self.pool = ThreadPoolExecutor(max_workers=6)
         self.wake = threading.Event()
+        self.gem_wake = threading.Event()
         self.events = []        # activity feed shown in the panel
         self.job = None         # current/last multi-country check (progress bar)
         self.job_seq = 0
@@ -503,7 +509,7 @@ class State:
     def g(self, cc):
         return self.gemini.setdefault(cc, {"checking": False})
 
-    def check_gemini_many(self, ccs=None):
+    def check_gemini_many(self, ccs=None, source="manual"):
         """Queue Gemini Web + API checks; returns (job_id, number queued)."""
         disabled = read_disabled()
         targets = []
@@ -511,6 +517,8 @@ class State:
         with self.lock:
             for cc, port in read_countries():
                 if cc in disabled or (ccs and cc not in ccs):
+                    continue
+                if source == "auto" and "rotate_from" in self.h(cc):
                     continue
                 gg = self.g(cc)
                 if gg.get("checking"):
@@ -522,17 +530,17 @@ class State:
                 return None, 0
             self.job_seq += 1
             job_id = self.job_seq
-            if len(targets) > 1 or not (self.job and self.job["running"]):
+            if source != "auto" and (len(targets) > 1 or not (self.job and self.job["running"])):
                 self.job = {"id": job_id, "kind": "gemini", "total": len(targets), "done": 0,
-                            "running": True, "source": "manual", "started": now,
+                            "running": True, "source": source, "started": now,
                             "ccs": [c for c, _, _ in targets], "ok": 0, "partial": 0, "blocked": 0}
-        if len(targets) > 1:
+        if len(targets) > 1 and source != "auto":
             self.event("gemall_start", total=len(targets))
         for cc, port, gen in targets:
-            self.pool.submit(self.check_gemini, cc, port, job_id, gen)
+            self.pool.submit(self.check_gemini, cc, port, job_id, source, gen)
         return job_id, len(targets)
 
-    def check_gemini(self, cc, port, job_id, gen=0):
+    def check_gemini(self, cc, port, job_id, source="manual", gen=0):
         try:
             r = probe_gemini(port, CONF.get("gemini_api_key", ""))
         except Exception as e:
@@ -544,6 +552,7 @@ class State:
         bucket = "ok" if r["status"] == "ok" else ("partial" if r["status"] == "partial" else "blocked")
         finished = None
         stale = False
+        prev_st = None
         with self.lock:
             gg = self.g(cc)
             if self.gen.get(cc, 0) != gen:
@@ -551,6 +560,7 @@ class State:
                 gg["checking"] = False
                 gg.pop("checking_since", None)
             else:
+                prev_st = gg.get("status")
                 gg["checking"] = False
                 gg.pop("checking_since", None)
                 gg["checked_at"] = int(time.time())
@@ -558,6 +568,9 @@ class State:
                 gg["web"] = r["web"]
                 gg["api"] = r["api"]
                 gg["trust"] = r["trust"]
+                if r["status"] == "ok":
+                    gg["auto_rotates"] = 0
+                    gg.pop("rotate_cooldown_until", None)
             job = self.job
             if job and job["id"] == job_id:
                 job["done"] += 1
@@ -568,11 +581,59 @@ class State:
                     finished = dict(job)
         if stale:
             return
-        self.event("gemini", cc, status=r["status"], web=r["web"]["status"],
-                   api=r["api"]["status"], trust=r["trust"]["status"])
-        if finished and finished["total"] > 1:
+        if source != "auto" or prev_st != r["status"]:
+            self.event("gemini", cc, status=r["status"], web=r["web"]["status"],
+                       api=r["api"]["status"], trust=r["trust"]["status"],
+                       auto=(source in ("auto", "auto_rotate")))
+        if finished and finished["total"] > 1 and source != "auto":
             self.event("gemall_done", total=finished["total"], ok=finished["ok"],
                        partial=finished["partial"], blocked=finished["blocked"])
+        if source in ("auto", "auto_rotate") and r["status"] in ("blocked", "partial"):
+            self.maybe_gemini_rotate(cc, r["status"])
+
+    def maybe_gemini_rotate(self, cc, gem_status):
+        if not CONF.get("auto_gemini_rotate") or cc in read_disabled():
+            return
+        info = systemd_info([cc]).get(cc, {})
+        if info.get("active") != "active" or (info.get("uptime") or 0) < STARTUP_GRACE:
+            return
+        now = time.time()
+        with self.lock:
+            if "rotate_from" in self.h(cc):
+                return
+            gg = self.g(cc)
+            if gg.get("rotate_cooldown_until", 0) > now:
+                return
+            tries = gg.get("auto_rotates", 0)
+            if tries >= GEM_ROTATE_MAX:
+                gg["rotate_cooldown_until"] = now + GEM_ROTATE_COOLDOWN
+                gg["auto_rotates"] = 0
+                giveup = True
+            else:
+                tries += 1
+                gg["auto_rotates"] = tries
+                giveup = False
+                prev_hh = self.health.get(cc, {})
+                old_ip = prev_hh.get("ip", "") if prev_hh.get("ok") else ""
+                self.gen[cc] = self.gen.get(cc, 0) + 1
+                gen = self.gen[cc]
+        if giveup:
+            self.event("gem_rotate_giveup", cc, tries=GEM_ROTATE_MAX)
+            return
+        code, _, _ = run([CLI, "rotate", cc], timeout=60)
+        if code != 0:
+            return
+        with self.lock:
+            if self.gen.get(cc, 0) != gen:
+                return
+            gg = self.g(cc)
+            for k in ("checked_at", "status", "web", "api", "trust"):
+                gg.pop(k, None)
+            self.health[cc] = {"fails": 0, "checking": False, "last_heal": 0,
+                               "rotate_from": old_ip, "rotate_tries": 0,
+                               "recheck_gemini": True, "gem_auto_source": "auto_rotate"}
+        self.event("gem_rotate", cc, attempt=tries, max=GEM_ROTATE_MAX, old_ip=old_ip, reason=gem_status)
+        self.check_later(cc, 45, gen=gen, source="rotate")
 
     def check_many(self, ccs=None, source="manual"):
         """Queue checks; returns (job_id, number queued)."""
@@ -619,6 +680,7 @@ class State:
         stale = False
         recheck_gen = None
         recheck_gemini = False
+        gem_source = "manual"
         rotate_ev = None
         suppress_check_ev = False
         with self.lock:
@@ -633,6 +695,7 @@ class State:
                     rotate_from = hh.pop("rotate_from", None)
                     hh.pop("rotate_tries", None)
                     recheck_gemini = bool(hh.pop("recheck_gemini", False))
+                    gem_source = hh.pop("gem_auto_source", "manual")
                     hh["checked_at"] = int(time.time())
                     hh["last_status"] = st
                     hh.update(ok=True, ip=r["ip"], exit_cc=r["cc"], latency=r["latency"], error="", fails=0)
@@ -650,6 +713,7 @@ class State:
                     hh.pop("rotate_from", None)
                     hh.pop("rotate_tries", None)
                     hh.pop("recheck_gemini", None)
+                    hh.pop("gem_auto_source", None)
                     hh.pop("rotate_prev", None)
                     hh["checked_at"] = int(time.time())
                     hh["last_status"] = st
@@ -667,7 +731,7 @@ class State:
         if stale:
             return
         if recheck_gemini:
-            self.check_gemini_many({cc})
+            self.check_gemini_many({cc}, source=gem_source)
         if rotate_ev is not None:
             self.event("rotate_result", cc, **rotate_ev)
         # manual checks always show up in the activity feed, automatic ones only on change
@@ -714,6 +778,23 @@ class State:
             self.check_many(source="auto")
             self.wake.wait(max(60, int(CONF.get("check_interval", 300))))
             self.wake.clear()
+
+    def gemini_loop(self):
+        time.sleep(35)
+        last_run = 0.0
+        while True:
+            iv = max(300, int(CONF.get("gemini_interval", 1800)))
+            if CONF.get("auto_gemini"):
+                now = time.monotonic()
+                if last_run == 0.0 or now - last_run >= iv:
+                    last_run = now
+                    self.check_gemini_many(source="auto")
+                wait_for = max(5.0, iv - (time.monotonic() - last_run))
+            else:
+                last_run = 0.0
+                wait_for = iv
+            self.gem_wake.wait(wait_for)
+            self.gem_wake.clear()
 
     def snapshot(self):
         countries = read_countries()
@@ -768,7 +849,10 @@ class State:
             "system": meminfo(),
             "settings": {"check_interval": CONF["check_interval"], "autoheal": CONF["autoheal"],
                          "username": CONF["username"], "base_path": CONF["base_path"],
-                         "has_gemini_key": bool(CONF.get("gemini_api_key"))},
+                         "has_gemini_key": bool(CONF.get("gemini_api_key")),
+                         "auto_gemini": bool(CONF.get("auto_gemini")),
+                         "gemini_interval": int(CONF.get("gemini_interval", 1800)),
+                         "auto_gemini_rotate": bool(CONF.get("auto_gemini_rotate"))},
             "events": events,
             "job": job,
             "now": int(time.time()),
@@ -1060,6 +1144,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             iv = int(data["check_interval"])
             if not 60 <= iv <= 86400:
                 raise ValueError("فاصله‌ی بررسی باید بین ۶۰ تا ۸۶۴۰۰ ثانیه باشد")
+        if "gemini_interval" in data:
+            giv = int(data["gemini_interval"])
+            if not 300 <= giv <= 86400:
+                raise ValueError("فاصله‌ی بررسی خودکار Gemini باید بین ۳۰۰ تا ۸۶۴۰۰ ثانیه باشد")
         if user_changed and not USER_RE.match(new_user):
             raise ValueError("نام کاربری: ۳ تا ۳۲ کاراکتر از حروف انگلیسی، عدد و _ . @ -")
         if path_changed and (not PATH_RE.match(new_path) or new_path.lower() in ("api", "static")):
@@ -1074,6 +1162,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             CONF["check_interval"] = int(data["check_interval"])
         if "autoheal" in data:
             CONF["autoheal"] = bool(data["autoheal"])
+        if "auto_gemini" in data:
+            CONF["auto_gemini"] = bool(data["auto_gemini"])
+        if "gemini_interval" in data:
+            CONF["gemini_interval"] = int(data["gemini_interval"])
+        if "auto_gemini_rotate" in data:
+            CONF["auto_gemini_rotate"] = bool(data["auto_gemini_rotate"])
         if "gemini_api_key" in data:
             gk = str(data["gemini_api_key"] or "").strip()
             CONF["gemini_api_key"] = "" if gk == "__CLEAR__" else gk
@@ -1093,6 +1187,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             headers.append(self.cookie(self.token(), SESSION_TTL))
         save_conf(CONF)
         STATE.wake.set()
+        STATE.gem_wake.set()
         STATE.event("settings", user=user_changed, path=path_changed, pw=bool(new_pw))
         return self.send(200, {"ok": True, "base_path": CONF["base_path"]}, headers=headers)
 
@@ -1112,6 +1207,7 @@ def serve():
         ctx.load_cert_chain(CONF["cert_file"], CONF["key_file"])
         httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
     threading.Thread(target=STATE.loop, daemon=True).start()
+    threading.Thread(target=STATE.gemini_loop, daemon=True).start()
     print(f"panel listening on {CONF['listen']}:{CONF['port']}/{CONF['base_path']}/", flush=True)
     httpd.serve_forever()
 
@@ -1383,10 +1479,20 @@ bdi{unicode-bidi:isolate;direction:ltr}
         <div class="field"><label>ری‌استارت خودکار کشورهای قطع</label>
           <div class="inline" style="height:40px"><span class="hint">بعد از ۳ خطای پشت‌سرهم</span><label class="sw"><input type="checkbox" id="sHeal"><span></span></label></div></div>
       </div>
+    </div>
+    <div class="sec"><h4 id="secGem"></h4>
+      <div class="row2">
+        <div class="field"><label>تست خودکار Gemini</label>
+          <div class="inline" style="height:40px"><span class="hint">بررسی دوره‌ای همه‌ی کشورها</span><label class="sw"><input type="checkbox" id="sAutoGem"><span></span></label></div></div>
+        <div class="field"><label>فاصله‌ی تست Gemini (ثانیه)</label><input id="sGemInt" class="ltr num" type="number" min="300" max="86400"></div>
+      </div>
+      <div class="field"><label>تغییر خودکار IP در صورت بلاک/کثیف بودن</label>
+        <div class="inline"><span class="hint">در صورت مسدود بودن یا کپچا، حداکثر ۳ بار IP عوض می‌شود و در صورت ناموفق بودن ۱ ساعت استراحت می‌کند</span>
+          <label class="sw"><input type="checkbox" id="sAutoGemRot"><span></span></label></div></div>
       <div class="field"><label>کلید Gemini API <span class="hint">(اختیاری — برای تست دقیق GeoIP روی API)</span></label>
         <div class="inline" style="gap:8px"><input id="sGemKey" class="ltr" type="password" style="flex:1" autocomplete="off" placeholder="AIza...">
           <button type="button" class="btn sm" id="btnClrGem" onclick="clearGemKey()" style="display:none">حذف کلید</button></div>
-        <span class="hint" id="sGemHint">بدون کلید فقط خطای 403 لبه گوگل و GeoIP وب‌اپ (vXmutd) بررسی می‌شود.</span></div>
+        <span class="hint" id="sGemHint">بدون کلید فقط خطای 403 لبه گوگل، کپچای سرچ و GeoIP وب‌اپ (vXmutd) بررسی می‌شود.</span></div>
     </div>
     <div class="sec"><h4 id="secAcc"></h4>
       <div class="row2">
@@ -1570,7 +1676,7 @@ function render(){
         bad=C.filter(c=>["down","failed","mismatch"].includes(c.status));
   const sys=S.system,used=sys.total&&sys.available!=null?sys.total-sys.available:null;
   const pct=used&&sys.total?Math.round(used/sys.total*100):0;
-  $("sub").innerHTML=`${on.length} کشور روشن · بررسی خودکار هر <bdi>${dur(S.settings.check_interval)}</bdi>`;
+  $("sub").innerHTML=`${on.length} کشور روشن · بررسی خودکار هر <bdi>${dur(S.settings.check_interval)}</bdi>${S.settings.auto_gemini?` · Gemini خودکار هر <bdi>${dur(S.settings.gemini_interval)}</bdi>`:""}`;
   $("stats").innerHTML=
    `<div class="stat"><div class="ic c-acc">${ic("globe")}</div><div><b class="num"><bdi>${on.length} / ${C.length}</bdi></b><span>کشور روشن</span></div></div>
     <div class="stat"><div class="ic c-ok">${ic("shield")}</div><div><b class="num">${ok.length}</b><span>سالم</span></div></div>
@@ -1679,10 +1785,13 @@ function evView(e){
     case "checkall_start":return["c-info","pulse",`بررسی سلامت <b>${e.total}</b> کشور شروع شد`];
     case "checkall_done":return[e.down?"c-warn":"c-ok","shield",`بررسی همه تمام شد: ${e.ok} سالم${e.mismatch?`، ${e.mismatch} متفاوت`:""}${e.down?`، ${e.down} قطع`:""}`];
     case "gemini":{
+      const tag=e.auto?` <small>(خودکار)</small>`:"";
       const w=gemSubLbl(e.web),a=gemSubLbl(e.api),t=e.trust?` · IP: ${gemSubLbl(e.trust)}`:"";
-      if(e.status=="ok")return["c-ok","spark",`Gemini روی ${n} باز و تمیز است (وب و API)`];
-      if(e.status=="partial")return["c-warn","spark",`Gemini روی ${n} نیمه‌باز/مشکوک است (وب: ${w} · API: ${a}${t})`];
-      return["c-bad","spark",`Gemini روی ${n} مسدود است (وب: ${w} · API: ${a}${t})`];}
+      if(e.status=="ok")return["c-ok","spark",`Gemini روی ${n} باز و تمیز است (وب و API)${tag}`];
+      if(e.status=="partial")return["c-warn","spark",`Gemini روی ${n} نیمه‌باز/مشکوک است (وب: ${w} · API: ${a}${t})${tag}`];
+      return["c-bad","spark",`Gemini روی ${n} مسدود است (وب: ${w} · API: ${a}${t})${tag}`];}
+    case "gem_rotate":return["c-info","shuffle",`تغییر خودکار IP ${n} برای رفع محدودیت Gemini <small>(تلاش <bdi>${e.attempt}/${e.max}</bdi>)</small>`];
+    case "gem_rotate_giveup":return["c-bad","alert",`تغییر خودکار IP ${n} بعد از ${e.tries} بار تلاش ناموفق متوقف شد (۱ ساعت استراحت)`];
     case "gemall_start":return["c-info","spark",`بررسی دسترسی Gemini برای <b>${e.total}</b> کشور شروع شد`];
     case "gemall_done":return[e.blocked?"c-warn":"c-ok","spark",`تست Gemini تمام شد: ${e.ok} باز${e.partial?`، ${e.partial} نیمه‌باز`:""}${e.blocked?`، ${e.blocked} مسدود`:""}`];
     case "toggle":return[e.on?"c-ok":"c-acc","power",`${n} ${e.on?"روشن شد":"خاموش شد"}`];
@@ -1794,6 +1903,7 @@ let clrGem=false;
 function clearGemKey(){clrGem=true;$("sGemKey").value="";$("sGemKey").placeholder="کلید هنگام ذخیره حذف می‌شود";$("btnClrGem").style.display="none";}
 function openSettings(){
   const s=S.settings;$("sInt").value=s.check_interval;$("sHeal").checked=s.autoheal;
+  $("sAutoGem").checked=!!s.auto_gemini;$("sGemInt").value=s.gemini_interval||1800;$("sAutoGemRot").checked=!!s.auto_gemini_rotate;
   $("sUser").value=s.username;$("sPath").value=s.base_path;$("sPw").value="";$("sCur").value="";$("sErr").textContent="";
   clrGem=false;$("sGemKey").value="";
   $("sGemKey").placeholder=s.has_gemini_key?"کلید ذخیره شده است (برای تغییر وارد کنید)":"AIza...";
@@ -1801,7 +1911,10 @@ function openSettings(){
   pathPreview();$("m-set").classList.add("open");
 }
 async function saveSettings(){
-  const b={check_interval:+$("sInt").value,autoheal:$("sHeal").checked,username:$("sUser").value.trim(),
+  const b={check_interval:+$("sInt").value,autoheal:$("sHeal").checked,
+           auto_gemini:$("sAutoGem").checked,gemini_interval:+$("sGemInt").value,
+           auto_gemini_rotate:$("sAutoGemRot").checked,
+           username:$("sUser").value.trim(),
            base_path:$("sPath").value.trim().replace(/^\/+|\/+$/g,""),current_password:$("sCur").value};
   if($("sPw").value)b.new_password=$("sPw").value;
   const gk=$("sGemKey").value.trim();
@@ -1834,7 +1947,7 @@ $("searchBox").insertAdjacentHTML("afterbegin",ic("search"));
 $("feedTitle").innerHTML=ic("list")+"فعالیت‌ها";
 $("outTitle").innerHTML=ic("code")+"Outbounds برای x-ui / 3x-ui";
 $("setTitle").innerHTML=ic("gear")+"تنظیمات";
-$("secHealth").innerHTML=ic("pulse")+"بررسی سلامت";$("secAcc").innerHTML=ic("user")+"حساب و آدرس پنل";
+$("secHealth").innerHTML=ic("pulse")+"بررسی سلامت";$("secGem").innerHTML=ic("spark")+"بررسی خودکار Gemini";$("secAcc").innerHTML=ic("user")+"حساب و آدرس پنل";
 $("btnCopy").innerHTML=ic("copy")+"کپی";$("logRefresh").innerHTML=ic("refresh")+"تازه‌سازی";$("logRefresh").onclick=()=>logs();
 ["x1","x2","x3"].forEach(id=>$(id).innerHTML=ic("x"));
 applyTheme(getTheme());
